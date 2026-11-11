@@ -381,7 +381,7 @@ export function CategoryTransactionsTable({
             <SortableCategoryHeader label="Description" sortKey="description" activeSort={sort} onSort={toggleSort} />
             <SortableCategoryHeader label="Label" sortKey="label" activeSort={sort} onSort={toggleSort} />
             <div className="flex min-w-0 w-full justify-center px-0.5 text-center">
-              <span className="line-clamp-2 max-w-full text-[10px] font-medium leading-tight tracking-wide text-muted-foreground">
+              <span className="max-w-full truncate whitespace-nowrap text-[10px] font-medium leading-none tracking-wide text-muted-foreground">
                 Category / Subcategory
               </span>
             </div>

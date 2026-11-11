@@ -154,22 +154,22 @@ export default function AnalyticsPage() {
       leftContent={insightsStack}
       centerMode="fill"
     >
-      <div
-        className="flex h-full min-h-0 flex-col overflow-hidden bg-app-canvas pt-0"
-        style={{
-          paddingLeft: "1cm",
-          paddingRight: "1cm",
-          paddingBottom: `calc(1cm + ${FINTRK_BOTTOM_PANEL_RAIL_H_PX}px)`,
-        }}
-      >
-        <motion.div
-          className="flex min-h-0 flex-1 flex-col"
-          initial={{ opacity: 0, y: 12 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ delay: 0.05 }}
+      <div className="flex h-full min-h-0 justify-center overflow-hidden bg-app-canvas">
+        <div
+          className="app-container flex h-full min-h-0 flex-col overflow-hidden pt-3"
+          style={{
+            paddingBottom: `calc(0.75rem + ${FINTRK_BOTTOM_PANEL_RAIL_H_PX}px)`,
+          }}
         >
-          <MonthlyStackedSpend months={72} fill onFiltersChange={onChartFiltersChange} />
-        </motion.div>
+          <motion.div
+            className="flex min-h-0 flex-1 flex-col"
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ delay: 0.05 }}
+          >
+            <MonthlyStackedSpend months={72} fill onFiltersChange={onChartFiltersChange} />
+          </motion.div>
+        </div>
       </div>
     </WorkspacePanelShell>
   );

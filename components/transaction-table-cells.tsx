@@ -1,7 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle, ChevronDown, Copy, FileText, Globe, Repeat, Search } from "lucide-react";
 import { openStatementViewer } from "@/lib/open-statement-viewer";
@@ -75,26 +74,16 @@ export interface TransactionTableUserCategory {
 }
 
 export const TRANSACTION_TABLE_ROW_GRID =
-  "sm:grid-cols-[auto_minmax(0,1.65fr)_minmax(4.5rem,6.5rem)_minmax(0,12rem)_minmax(7.5rem,10rem)_80px_minmax(7rem,1.25fr)_64px]";
+  "sm:grid-cols-[auto_minmax(13rem,1.25fr)_minmax(4rem,5.25rem)_20.75rem_minmax(6.75rem,8.25rem)_3.75rem_minmax(7rem,0.75fr)_3.5rem]";
 
 export const FLOATING_EDITOR_Z = 2147483646;
 
-function transactionReferenceDisplay(txn: TransactionRowData): string | null {
-  const ref = txn.referenceId?.trim();
-  if (ref) return ref.replace(/\s+/g, " ");
-  return null;
-}
-
-function transactionReferenceTitle(txn: TransactionRowData): string | undefined {
-  const ref = txn.referenceId?.trim();
-  return ref || undefined;
-}
-
-/** Plain-text subtitle for tooltips / accessibility (includes network name when a logo is shown). */
+/** Account details for the hover tooltip, including the account kind. */
 function transactionSourceSubtitleTitle(txn: TransactionRowData): string {
-  const kind = accountKindSubtitleLabel(txn.accountType, txn.accountCardNetwork);
+  const network = txn.accountCardNetwork?.trim().toLowerCase() || null;
+  const kind = accountKindSubtitleLabel(txn.accountType, network);
   const masked = formatMaskedNumber(txn.accountMaskedNumber);
-  const net = cardNetworkLabel(txn.accountCardNetwork);
+  const net = cardNetworkLabel(network);
   const bank =
     (txn.accountInstitutionName?.trim() || txn.accountName?.trim() || "") || null;
 
@@ -105,49 +94,51 @@ function transactionSourceSubtitleTitle(txn: TransactionRowData): string {
 }
 
 function TransactionSourceSubtitle({ txn }: { txn: TransactionRowData }) {
-  const kind = accountKindSubtitleLabel(txn.accountType, txn.accountCardNetwork);
+  const network = txn.accountCardNetwork?.trim().toLowerCase() || null;
+  const kind = accountKindSubtitleLabel(txn.accountType, network);
+  const showKind = Boolean(kind) && txn.accountType !== "credit";
   const masked = formatMaskedNumber(txn.accountMaskedNumber);
   const bank =
     (txn.accountInstitutionName?.trim() || txn.accountName?.trim() || "") || null;
-  const network = txn.accountCardNetwork;
   const showLogo =
     Boolean(masked) && Boolean(network) && network !== "unknown";
 
+  if (!showKind && !showLogo && !masked && !bank) return null;
+
+  const title = transactionSourceSubtitleTitle(txn);
   const sep = (
     <span className="inline-block shrink-0" aria-hidden>
       {TRANSACTION_SUBTITLE_SEPARATOR}
     </span>
   );
-
-  const segments: ReactNode[] = [];
-  if (kind) segments.push(<span>{kind}</span>);
-  if (showLogo || masked) {
-    segments.push(
-      <span className="inline-flex items-center gap-1 align-middle">
-        {showLogo ? <CardNetworkLogo network={network} className="relative top-px" /> : null}
-        {masked ? (
-          <span className="font-mono tabular-nums tracking-tight text-muted-foreground">{masked}</span>
-        ) : null}
-      </span>,
-    );
-  }
-  if (bank) segments.push(<span>{bank}</span>);
-
-  if (segments.length === 0) return null;
-
-  const title = transactionSourceSubtitleTitle(txn);
+  const hasCard = showLogo || Boolean(masked);
 
   return (
-    <p className="mt-0.5 min-w-0 max-w-full text-[9px] leading-snug" title={title}>
-      <span className="block min-w-0 truncate text-muted-foreground">
-        {segments.map((node, i) => (
-          <Fragment key={i}>
-            {i > 0 ? sep : null}
-            {node}
-          </Fragment>
-        ))}
-      </span>
-    </p>
+    <span
+      className="inline-flex min-w-0 items-center text-[9px] leading-none text-muted-foreground"
+      title={title}
+      aria-label={title}
+    >
+      {showKind ? <span className="shrink-0 whitespace-nowrap">{kind}</span> : null}
+      {showKind && (hasCard || bank) ? sep : null}
+      {showLogo ? <CardNetworkLogo network={network} className="relative top-px shrink-0" /> : null}
+      {masked ? (
+        <span
+          className={cn(
+            "shrink-0 whitespace-nowrap font-mono tabular-nums tracking-tight",
+            showLogo && "ml-1",
+          )}
+        >
+          {masked}
+        </span>
+      ) : null}
+      {bank ? (
+        <>
+          {(showKind || hasCard) ? sep : null}
+          <span className="min-w-0 truncate whitespace-nowrap">{bank}</span>
+        </>
+      ) : null}
+    </span>
   );
 }
 
@@ -519,8 +510,8 @@ export function TransactionLabelCell({
           className={cn(
             "w-full max-w-full truncate text-left font-mono text-[11px] tabular-nums transition-[background-color,border-color,box-shadow]",
             value?.trim()
-              ? "rounded-md px-1.5 py-1 text-foreground hover:bg-chart-muted"
-              : "min-h-[1.75rem] rounded-full bg-white/[0.015] px-3 py-1.5 hover:bg-chart-muted",
+              ? "truncate whitespace-nowrap rounded-md px-1.5 py-0.5 text-foreground hover:bg-chart-muted"
+              : "h-6 rounded-full bg-white/[0.015] px-3 hover:bg-chart-muted",
           )}
         >
           {value?.trim() ? value : null}
@@ -652,11 +643,12 @@ export function TransactionNoteCell({
           className={cn(
             "w-full max-w-full text-left text-[11px] leading-snug transition-[background-color,border-color,box-shadow]",
             value?.trim()
-              ? "rounded-md px-1.5 py-1 text-foreground hover:bg-chart-muted"
-              : "min-h-[1.75rem] rounded-full bg-white/[0.015] px-3 py-1.5 hover:bg-chart-muted",
+              ? "truncate whitespace-nowrap rounded-md px-1.5 py-0.5 text-foreground hover:bg-chart-muted"
+              : "h-6 rounded-full bg-white/[0.015] px-3 hover:bg-chart-muted",
           )}
+          title={value?.trim() || undefined}
         >
-          {value?.trim() ? <span className="line-clamp-3 break-words">{value}</span> : null}
+          {value?.trim() ? <span className="block truncate">{value}</span> : null}
         </button>
       )}
     </div>
@@ -705,46 +697,36 @@ export function MerchantNameEditor({
 
   if (!editing) {
     return (
-      <div className="min-w-0">
+      <div className="flex min-w-0 items-center gap-1">
+        {txn.statementId != null && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              openStatementViewer({
+                statementId: txn.statementId!,
+                fileName: txn.statementFileName,
+              });
+            }}
+            className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted-foreground/80 transition-colors hover:bg-[#0BC18D]/10 hover:text-[#0BC18D]"
+            title={txn.statementFileName ? `View source statement: ${txn.statementFileName}` : "View source statement"}
+            aria-label="View statement"
+          >
+            <FileText className="h-3 w-3 shrink-0" aria-hidden />
+          </button>
+        )}
         <div
-          className="min-w-0 cursor-pointer rounded-md py-0.5 -my-0.5 pr-1 ring-0 hover:ring-1 hover:ring-chart-border hover:bg-chart-muted transition-[box-shadow,background]"
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 overflow-hidden rounded-md py-0.5 -my-0.5 pr-1 ring-0 transition-[box-shadow,background] hover:bg-chart-muted hover:ring-1 hover:ring-chart-border"
           onClick={(e) => {
             e.stopPropagation();
             setEditing(true);
             setApplyAll(true);
           }}
         >
-          <p className="text-xs font-medium text-foreground truncate">
+          <p className="min-w-0 shrink truncate text-xs font-medium text-foreground">
             {transactionDisplayName(txn.merchantName, txn.rawDescription)}
           </p>
           <TransactionSourceSubtitle txn={txn} />
-          {transactionReferenceDisplay(txn) != null && (
-            <p
-              className="mt-0.5 min-w-0 max-w-full text-[9px] leading-snug"
-              title={transactionReferenceTitle(txn)}
-            >
-              <span className="block min-w-0 truncate text-muted-foreground">
-                {transactionReferenceDisplay(txn)}
-              </span>
-            </p>
-          )}
-          {txn.statementId != null && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                openStatementViewer({
-                  statementId: txn.statementId!,
-                  fileName: txn.statementFileName,
-                });
-              }}
-              className="mt-1 inline-flex items-center gap-1 rounded-md px-1 py-0.5 -ml-1 text-[9px] font-medium text-muted-foreground/80 transition-colors hover:bg-[#0BC18D]/10 hover:text-[#0BC18D]"
-              title={txn.statementFileName ? `View source statement: ${txn.statementFileName}` : "View source statement"}
-            >
-              <FileText className="h-2.5 w-2.5 shrink-0" aria-hidden />
-              View statement
-            </button>
-          )}
         </div>
       </div>
     );
@@ -1068,8 +1050,13 @@ export function CategoryCellEditor({
       <button
         type="button"
         onClick={() => setOpen((value) => !value)}
+        title={
+          txn.subcategoryName
+            ? `${txn.categoryName ?? "Uncategorized"} · ${txn.subcategoryName}`
+            : (txn.categoryName ?? "Uncategorized")
+        }
         className={cn(
-          "flex min-w-0 w-full items-center gap-2.5 rounded-md py-0.5 -my-0.5 pr-1 transition-[box-shadow,background]",
+          "flex min-w-0 w-full items-center gap-2 whitespace-nowrap rounded-md py-0.5 -my-0.5 pr-1 transition-[box-shadow,background]",
           open
             ? "ring-1 ring-[#0BC18D]/40 bg-chart-muted cursor-pointer"
             : "ring-0 hover:ring-1 hover:ring-chart-border hover:bg-chart-muted cursor-pointer",
@@ -1078,18 +1065,14 @@ export function CategoryCellEditor({
         <TransactionCategoryIcon
           categoryName={txn.categoryName}
           subcategoryName={txn.subcategoryName}
-          size="md"
+          size="sm"
         />
-        <div className="flex min-w-0 flex-1 flex-col items-start justify-center gap-0.5 text-left">
-          <span className="block w-full max-w-full truncate text-[12px] text-foreground">
-            {txn.categoryName ?? "Uncategorized"}
-          </span>
+        <span className="min-w-0 flex-1 truncate text-left text-[12px] leading-none">
+          <span className="text-foreground">{txn.categoryName ?? "Uncategorized"}</span>
           {txn.subcategoryName ? (
-            <span className="block w-full max-w-full truncate text-[11px] text-muted-foreground">
-              {txn.subcategoryName}
-            </span>
+            <span className="text-muted-foreground"> · {txn.subcategoryName}</span>
           ) : null}
-        </div>
+        </span>
         <ChevronDown
           className={cn(
             "w-3 h-3 shrink-0 transition-transform",

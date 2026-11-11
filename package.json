@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "bash scripts/run-dev-local.sh",
     "dev:local": "bash scripts/run-dev-local.sh",
     "env:production": "vercel env pull .env.local --environment=production --yes",
     "env:sync-clerk": "bash scripts/sync-clerk-env-to-vercel.sh",

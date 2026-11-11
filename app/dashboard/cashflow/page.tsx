@@ -243,9 +243,10 @@ export default function CashflowPage() {
       bottomLabel="Notes"
       centerMode="fill"
     >
+      <div className="flex min-h-0 flex-1 justify-center overflow-hidden bg-app-canvas">
       <div
         ref={sankeySelectionRef}
-        className={`flex min-h-0 flex-1 flex-col bg-app-canvas ${selectedCategory ? "overflow-y-auto" : "overflow-hidden"}`}
+        className={`app-container flex h-full min-h-0 flex-col ${selectedCategory ? "overflow-y-auto" : "overflow-hidden"}`}
       >
         <div
           ref={sankeyAreaRef}
@@ -310,6 +311,7 @@ export default function CashflowPage() {
             />
           </div>
         ) : null}
+      </div>
       </div>
     </WorkspacePanelShell>
   );

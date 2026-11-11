@@ -63,6 +63,10 @@ const DAILY_WALK_DAYS = 60;
 const CHART_HEIGHT = 660;
 const CHART_HEIGHT_FULL_INIT = 900;
 const CHART_HEIGHT_FULL_MIN = 540;
+/** Analytics stage: about twice the short landscape plot, still short of a full window. */
+const FILL_CHART_H_RATIO = 0.68;
+const FILL_CHART_MAX_H = 1040;
+const FILL_CHART_MIN_H = 300;
 const DENSE_BAR_THRESHOLD = 20;
 /** ~0.5mm gap between bars in dense mode (2px at standard density). */
 const DENSE_BAR_GAP_PX = 2;
@@ -616,12 +620,12 @@ export function MonthlyStackedSpend({
   const shellClass = cn(
     "text-card-foreground",
     fill
-      ? "flex h-full min-h-0 flex-1 flex-col gap-0 overflow-hidden border-0 bg-transparent py-0 shadow-none ring-0"
+      ? "flex min-h-0 flex-col gap-0 overflow-hidden border-0 bg-transparent py-0 shadow-none ring-0"
       : "border-chart-border bg-chart-surface shadow-chart",
   );
   const contentClass = cn(
     "overflow-visible pt-0",
-    fill && "flex min-h-0 flex-1 flex-col overflow-hidden px-0 pb-0",
+    fill && "flex min-h-0 flex-col overflow-hidden px-0 pb-0",
   );
   const placeholderClass = cn(
     "flex items-center justify-center text-sm text-muted-foreground",
@@ -1314,17 +1318,33 @@ function ChartView({
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
-    const ro = new ResizeObserver((entries) => {
-      const r = entries[0]?.contentRect;
-      if (!r) return;
+    const measure = () => {
+      const r = el.getBoundingClientRect();
+      const w = Math.max(fill ? 280 : 640, Math.floor(r.width));
+      if (fill && !fullscreen) {
+        const byAspect = Math.round(w * FILL_CHART_H_RATIO);
+        const byViewport = Math.max(FILL_CHART_MIN_H, window.innerHeight - 240);
+        const h = Math.max(
+          FILL_CHART_MIN_H,
+          Math.min(FILL_CHART_MAX_H, byAspect, byViewport),
+        );
+        setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+        return;
+      }
       const h = sizeToParent
-        ? Math.max(fill ? 220 : CHART_HEIGHT_FULL_MIN, Math.floor(r.height))
+        ? Math.max(CHART_HEIGHT_FULL_MIN, Math.floor(r.height))
         : CHART_HEIGHT;
-      setSize({ w: Math.max(fill ? 280 : 640, Math.floor(r.width)), h });
-    });
+      setSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
+    };
+    const ro = new ResizeObserver(measure);
     ro.observe(el);
-    return () => ro.disconnect();
-  }, [sizeToParent, fill]);
+    if (fill && !fullscreen) window.addEventListener("resize", measure);
+    measure();
+    return () => {
+      ro.disconnect();
+      if (fill && !fullscreen) window.removeEventListener("resize", measure);
+    };
+  }, [sizeToParent, fill, fullscreen]);
 
   const { months: rawMonths, primaryCurrency, avgMonthlyIncomeLast12, avgMonthlySpendLast12, categories } = data;
   const hidden = hiddenCategories ?? new Set<string>();
@@ -1479,7 +1499,7 @@ function ChartView({
       ref={wrapRef}
       className={cn(
         "relative w-full",
-        sizeToParent && "flex min-h-0 flex-1 flex-col",
+        fullscreen && "flex min-h-0 flex-1 flex-col",
       )}
     >
       {categoryFilterActive && drilldownLoading && !usingSubcategoryStacks ? (
@@ -1489,7 +1509,7 @@ function ChartView({
           </span>
         </div>
       ) : null}
-      <div className={cn("relative w-full", sizeToParent && "min-h-0 flex-1")}>
+      <div className={cn("relative w-full", fullscreen && "min-h-0 flex-1")}>
         <svg
           width={size.w}
           height={size.h}
@@ -1502,7 +1522,7 @@ function ChartView({
                 ? "Yearly stacked spend by category"
                 : "Monthly stacked spend by category"
           }
-          className={cn("block", fill && "h-full w-full max-h-full")}
+          className={cn("block w-full", fullscreen && "h-full max-h-full")}
         >
             <defs>
               <linearGradient id={`msb-shine-${shineId}`} x1="0" y1="0" x2="0" y2="1">

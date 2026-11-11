@@ -20,6 +20,20 @@ import {
 import { formatCurrency, formatDate } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
+const AMOUNT_GRAY = "#9AA1AB";
+const AMOUNT_GREEN_LIGHT = [183, 247, 212] as const;
+const AMOUNT_GREEN_DARK = [4, 120, 87] as const;
+
+/** Under 10 is gray. 10 to 150 eases from light green to dark green. 150 and up stays dark green. */
+function positiveAmountColor(amount: number): string {
+  if (amount < 10) return AMOUNT_GRAY;
+  const t = Math.min(1, (amount - 10) / 140);
+  const [r, g, b] = AMOUNT_GREEN_LIGHT.map((channel, i) =>
+    Math.round(channel + (AMOUNT_GREEN_DARK[i] - channel) * t),
+  );
+  return `rgb(${r} ${g} ${b})`;
+}
+
 export function TransactionTableRow({
   txn,
   rowIndex = 0,
@@ -85,7 +99,7 @@ export function TransactionTableRow({
   const spreadBps = txn.implicitFxSpreadBps ? parseFloat(txn.implicitFxSpreadBps) : 0;
 
   const rowClassName = cn(
-    "relative grid grid-cols-[auto_1fr] gap-1.5 border border-transparent px-2.5 py-2.5 pr-16 transition-colors hover:bg-chart-muted sm:justify-items-stretch sm:gap-2 sm:px-4 sm:py-3 sm:pr-4",
+    "relative grid grid-cols-[auto_1fr] gap-1.5 border border-transparent px-2.5 py-1 pr-16 transition-colors hover:bg-chart-muted sm:justify-items-stretch sm:gap-2 sm:px-4 sm:py-1 sm:pr-4",
     TRANSACTION_TABLE_ROW_GRID,
     txn.warningFlag &&
       "border-dotted border-[#ECAA0B]/80 bg-[#ECAA0B]/[0.035] shadow-[inset_0_0_0_1px_rgba(236,170,11,0.12)]",
@@ -107,7 +121,7 @@ export function TransactionTableRow({
       </TransactionInsightHover>
       <TransactionInsightHover txn={txn}>
         <div className="min-w-0 overflow-hidden">
-          <div className="min-w-0 flex flex-wrap items-center gap-1.5 py-0.5 -my-0.5 pr-1">
+          <div className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-hidden py-0.5 -my-0.5 pr-1">
             <div className="min-w-0 flex-1">
               <MerchantNameEditor txn={txn} onSaved={onSavedMerchantName} />
             </div>
@@ -146,25 +160,25 @@ export function TransactionTableRow({
       <div className="hidden min-w-0 sm:flex sm:h-full sm:w-full sm:items-center sm:justify-start">
         <CategoryCellEditor txn={txn} userCategories={userCategories} onSaved={onSavedCategory} />
       </div>
-      <div className="flex min-h-0 w-full min-w-0 max-w-full flex-col items-start justify-center text-left sm:h-full sm:min-h-[2.5rem]">
+      <div className="flex min-h-0 w-full min-w-0 max-w-full items-baseline gap-1 overflow-hidden whitespace-nowrap text-left sm:h-full">
         <span
           className={cn(
-            "min-w-0 whitespace-nowrap text-xs font-bold tabular-nums",
-            isPositive && "text-[#A7F3D0]",
+            "shrink-0 text-xs font-bold tabular-nums",
             isNegative && "text-[#FCA5A5]",
             !isPositive && !isNegative && "text-muted-foreground",
           )}
+          style={isPositive ? { color: positiveAmountColor(amt) } : undefined}
         >
           {isPositive ? "+" : isNegative ? "−" : ""}
           {formatCurrency(Math.abs(amt), txn.baseCurrency)}
         </span>
         {hasFx && txn.foreignAmount && (
-          <p className="whitespace-nowrap text-[9px] text-[#AD74FF]/70 tabular-nums">
+          <span className="min-w-0 truncate text-[9px] text-[#AD74FF]/70 tabular-nums">
             {formatCurrency(Math.abs(parseFloat(txn.foreignAmount)), txn.foreignCurrency!)}
             {spreadBps > 50 && (
               <span className="ml-1 text-[#FF6F69]">+{(spreadBps / 100).toFixed(1)}%</span>
             )}
-          </p>
+          </span>
         )}
       </div>
       <FlagsCell countryIso={txn.countryIso} isRecurring={txn.isRecurring} hasFx={hasFx} />

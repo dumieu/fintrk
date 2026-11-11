@@ -18,6 +18,9 @@ if [[ -f "$ROOT/.env.clerk.fin-trk" ]]; then
   set +a
 fi
 
+echo "Open https://local.fintrk.io:3004"
+echo "localhost is redirected there. Production Clerk keys reject https://localhost."
+
 exec npx next dev --webpack \
   --experimental-https \
   --experimental-https-key "$ROOT/.certs/fintrk-local-key.pem" \

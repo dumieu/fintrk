@@ -1,5 +1,5 @@
 import { clerkMiddleware, createRouteMatcher } from "@clerk/nextjs/server";
-import { NextResponse, type NextRequest } from "next/server";
+import { NextResponse, type NextFetchEvent, type NextRequest } from "next/server";
 import { isBillingExemptUserId } from "@/lib/billing-exempt";
 import { hasPlanSessionClaim, isProFromSessionClaims } from "@/lib/entitlement";
 import { captureMtkRedirect } from "@/lib/xtrk-mtk";
@@ -120,7 +120,30 @@ async function middlewareWithoutClerk(req: NextRequest) {
   return redirectUnauthenticatedToLanding(req);
 }
 
-export default CLERK_KEYS_PRESENT
+/**
+ * Production Clerk keys only accept fintrk.io and its subdomains.
+ * https://localhost:3004 is rejected, so send local dev to the hosts alias.
+ */
+function requestHostname(req: NextRequest) {
+  const host = (req.headers.get("x-forwarded-host") ?? req.headers.get("host") ?? "").toLowerCase();
+  if (host.startsWith("[")) {
+    const end = host.indexOf("]");
+    return end > 1 ? host.slice(1, end) : host;
+  }
+  return host.split(":")[0] ?? "";
+}
+
+function redirectDevLocalhost(req: NextRequest) {
+  if (process.env.NODE_ENV !== "development") return null;
+  const hostname = requestHostname(req);
+  if (hostname !== "localhost" && hostname !== "127.0.0.1" && hostname !== "::1") return null;
+  const url = req.nextUrl.clone();
+  url.protocol = "https:";
+  url.hostname = "local.fintrk.io";
+  return NextResponse.redirect(url);
+}
+
+const withClerk = CLERK_KEYS_PRESENT
   ? clerkMiddleware(
       async (auth, req) => {
         const tracked = captureMtkRedirect(req);
@@ -172,6 +195,12 @@ export default CLERK_KEYS_PRESENT
       { authorizedParties }
     )
   : middlewareWithoutClerk;
+
+export default function middleware(req: NextRequest, event: NextFetchEvent) {
+  const bounce = redirectDevLocalhost(req);
+  if (bounce) return bounce;
+  return withClerk(req, event);
+}
 
 export const config = {
   matcher: [
