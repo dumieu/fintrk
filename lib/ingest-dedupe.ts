@@ -1,98 +1,77 @@
 import { db, resilientQuery } from "@/lib/db";
-import { statements, fileUploadLog } from "@/lib/db/schema";
-import { and, eq, desc } from "drizzle-orm";
-
-export type IngestDedupeReason =
-  | "exact_duplicate"
-  | "previously_failed"
-  | "previously_empty"
-  | "in_progress"
-  | null;
-
-/** Reasons that should queue a new ingest attempt instead of skipping. */
-export function allowsReingest(reason: string | null | undefined): boolean {
-  return reason === "previously_failed" || reason === "previously_empty";
-}
+import { statements } from "@/lib/db/schema";
+import { and, desc, eq, ne } from "drizzle-orm";
 
 /**
- * File-level dedupe is content-hash only (SHA-256 of bytes / structured payload).
+ * What an upload is, relative to what the user has uploaded before.
  *
- * Name and size are NEVER used to block a completed upload. Mid-month and
- * end-of-month exports of the "same" statement often share a filename (or even
- * a similar size) but contain new transactions — those must always be processed.
- * Transaction-level unique keys absorb overlap; this gate only saves AI cost
- * when the user re-submits the exact same bytes.
+ *  new          never seen
+ *  updated      a file with this name was imported before, with different content
+ *  duplicate    these exact bytes were imported already
+ *  in_progress  these exact bytes are waiting or being processed
+ *  retry        these exact bytes failed, or produced nothing, last time
+ *
+ * Only identical content (SHA-256) is ever treated as the same file. A name
+ * and a size say nothing: a statement exported again later in the month keeps
+ * its name and gains rows, and must always be read.
  */
-export async function checkIngestDedupe(
+export type UploadState = "new" | "updated" | "duplicate" | "in_progress" | "retry";
+
+export type UploadLookup = {
+  state: UploadState;
+  /** The statement with identical content (duplicate, in_progress, retry). */
+  statementId: number | null;
+  /** The earlier statement with the same name (updated). */
+  supersedesId: number | null;
+};
+
+export async function lookupUpload(
   userId: string,
-  _fileName: string,
-  _fileSize: number,
+  fileName: string,
   fileHash: string | null,
-): Promise<{ isDuplicate: boolean; reason: IngestDedupeReason }> {
-  if (!fileHash) {
-    return { isDuplicate: false, reason: null };
+): Promise<UploadLookup> {
+  if (fileHash) {
+    const [same] = await resilientQuery(() =>
+      db
+        .select({
+          id: statements.id,
+          status: statements.status,
+          imported: statements.transactionsImported,
+          duplicate: statements.transactionsDuplicate,
+        })
+        .from(statements)
+        .where(and(eq(statements.userId, userId), eq(statements.fileHash, fileHash)))
+        .orderBy(desc(statements.createdAt))
+        .limit(1),
+    );
+    if (same) {
+      if (same.status === "uploaded" || same.status === "processing") {
+        return { state: "in_progress", statementId: same.id, supersedesId: null };
+      }
+      const empty = (same.imported ?? 0) === 0 && (same.duplicate ?? 0) === 0;
+      if (same.status === "failed" || empty) {
+        return { state: "retry", statementId: same.id, supersedesId: null };
+      }
+      return { state: "duplicate", statementId: same.id, supersedesId: null };
+    }
   }
 
-  const stmtRows = await resilientQuery(() =>
+  const [named] = await resilientQuery(() =>
     db
-      .select({
-        status: statements.status,
-        transactionsImported: statements.transactionsImported,
-        transactionsDuplicate: statements.transactionsDuplicate,
-      })
+      .select({ id: statements.id })
       .from(statements)
-      .where(and(eq(statements.userId, userId), eq(statements.fileHash, fileHash)))
+      .where(
+        and(
+          eq(statements.userId, userId),
+          eq(statements.fileName, fileName),
+          eq(statements.status, "completed"),
+          fileHash ? ne(statements.fileHash, fileHash) : undefined,
+        ),
+      )
       .orderBy(desc(statements.createdAt))
       .limit(1),
   );
-
-  if (stmtRows.length > 0) {
-    const s = stmtRows[0];
-    if (s.status === "failed") {
-      return { isDuplicate: true, reason: "previously_failed" };
-    }
-    if (s.status === "uploaded" || s.status === "processing") {
-      return { isDuplicate: true, reason: "in_progress" };
-    }
-    if (s.status === "completed") {
-      const imported = s.transactionsImported ?? 0;
-      const dupes = s.transactionsDuplicate ?? 0;
-      if (imported === 0 && dupes === 0) {
-        return { isDuplicate: true, reason: "previously_empty" };
-      }
-      return { isDuplicate: true, reason: "exact_duplicate" };
-    }
-  }
-
-  const logRows = await resilientQuery(() =>
-    db
-      .select({ outcome: fileUploadLog.outcome })
-      .from(fileUploadLog)
-      .where(and(eq(fileUploadLog.userId, userId), eq(fileUploadLog.fileHash, fileHash)))
-      .orderBy(desc(fileUploadLog.createdAt))
-      .limit(1),
-  );
-
-  if (logRows.length === 0) {
-    return { isDuplicate: false, reason: null };
-  }
-
-  const log = logRows[0];
-  if (log.outcome === "failed") {
-    return { isDuplicate: true, reason: "previously_failed" };
-  }
-
-  return { isDuplicate: true, reason: "exact_duplicate" };
-}
-
-/** True when ingest POST should reject this file as an already-processed duplicate. */
-export async function blocksIngestUpload(
-  userId: string,
-  fileName: string,
-  fileSize: number,
-  fileHash: string | null,
-): Promise<boolean> {
-  const { isDuplicate, reason } = await checkIngestDedupe(userId, fileName, fileSize, fileHash);
-  if (!isDuplicate) return false;
-  return !allowsReingest(reason);
+  return named
+    ? { state: "updated", statementId: null, supersedesId: named.id }
+    : { state: "new", statementId: null, supersedesId: null };
 }

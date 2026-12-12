@@ -1,10 +1,10 @@
 /**
  * Shared (client + server) constants for "Fin", the in-app FinTRK AI advisor.
  *
- * Pricing (internal only - never shown to users): GPT-5.6 Luna paid tier,
- * USD per 1M tokens (https://developers.openai.com/api/docs/pricing):
- *   input $0.20 · cache write $0.25 (1.25x) · cached input $0.02 (90% off)
- *   · output $1.20
+ * Pricing (internal only - never shown to users): GPT-6 Luna paid tier,
+ * short context, USD per 1M tokens (https://developers.openai.com/api/docs/models/gpt-6-luna):
+ *   input $0.10 · cache write $0.125 (30m, 1.25x) · cached input $0.01
+ *   · output $0.50
  * Output includes reasoning tokens, which is exactly why reasoning_effort is
  * pinned to "none".
  *
@@ -31,15 +31,22 @@
  * calendar day, resetting at 00:00 UTC. Dollar figures, token counts, and the
  * model identity are internal. The only user-facing surface is a percentage
  * allowance bar in the chat panel. Never show cents or dollars in the UI.
+ *
+ * Spoken input is dictation only: 15 seconds, transcribed by a separate
+ * speech call. A 2 second pause after real speech is detected on the device
+ * and the text is sent through this chat. Silence before speech is not
+ * uploaded. An empty transcript is not sent. The clip is not stored, the
+ * ledger is not sent to the transcriber, and that spend uses speech-cost.ts
+ * on the same daily row. It does not increment requestCount.
  */
 
-export const FIN_AI_MODEL = "gpt-5.6-luna";
+export const FIN_AI_MODEL = "gpt-6-luna";
 
 /** USD per one million tokens. */
-export const PRICE_INPUT_PER_M = 0.2;
-export const PRICE_CACHE_WRITE_PER_M = 0.25;
-export const PRICE_CACHED_INPUT_PER_M = 0.02;
-export const PRICE_OUTPUT_PER_M = 1.2;
+export const PRICE_INPUT_PER_M = 0.1;
+export const PRICE_CACHE_WRITE_PER_M = 0.125;
+export const PRICE_CACHED_INPUT_PER_M = 0.01;
+export const PRICE_OUTPUT_PER_M = 0.5;
 
 /**
  * Hard daily spend ceiling per user (internal accounting only). Resets 00:00

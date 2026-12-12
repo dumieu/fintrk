@@ -8,7 +8,7 @@ export interface DeleteUploadedStatementResult {
 }
 
 /**
- * Permanently remove one completed statement, its transactions, item-scoped
+ * Permanently remove one finished statement, its transactions, item-scoped
  * ignore rules for those txns, and upload-log rows so the same file can be
  * ingested again from scratch.
  * All deletes run in one Neon transaction so a mid-flight failure cannot leave
@@ -33,7 +33,13 @@ export async function deleteUploadedStatement(
   }[];
 
   const stmt = owned[0];
-  if (!stmt || stmt.status !== "completed") return null;
+  if (!stmt || (stmt.status !== "completed" && stmt.status !== "failed")) return null;
+
+  // Removing a statement is a clean slate for that file: rows the user had
+  // deleted from it may come back if the file is uploaded again.
+  await rawSql
+    .query(`DELETE FROM txn_tombstones WHERE user_id = $1 AND statement_id = $2`, [userId, statementId])
+    .catch(() => {});
 
   const results = (await rawSql.transaction((txn) => {
     const steps = [

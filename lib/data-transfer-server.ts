@@ -17,6 +17,7 @@ import { df, ef } from "@/lib/crypto/encryption";
 import { ensureUserCategories } from "@/lib/ensure-user-categories";
 import { wipeLedgerForReplace } from "@/lib/wipe-user-data";
 import { buildDedupeSignature } from "@/lib/txn-dedupe";
+import { ensureIngestSchema } from "@/lib/ingest/ensure-schema";
 import {
   FINTRK_DATA_EXPORT_FORMAT,
   FINTRK_DATA_EXPORT_VERSION,
@@ -50,6 +51,8 @@ export async function buildUserDataExport(
   userId: string,
   exportUserLabel: string,
 ): Promise<FintrkDataExport> {
+  // Whole-row transaction reads below name every column, including import-engine ones.
+  await ensureIngestSchema();
   const [accountRows, categoryRows, userRows, warnRows, labelRows, ignoreRows] =
     await Promise.all([
       resilientQuery(() =>
@@ -256,6 +259,7 @@ export async function importUserDataExport(
   if (!isFintrkDataExport(payload)) {
     throw new Error("Invalid FinTRK export file.");
   }
+  await ensureIngestSchema();
   if (payload.version > FINTRK_DATA_EXPORT_VERSION) {
     throw new Error(
       `This export file uses a newer format (v${payload.version}). Update FinTRK and try again.`,

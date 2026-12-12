@@ -1,620 +1,458 @@
 import "server-only";
-import { db, resilientQuery } from "@/lib/db";
-import { accounts, transactions, statements, userCategories, merchants, fileUploadLog, users, merchantWarningRules, merchantLabelRules } from "@/lib/db/schema";
-import { ensureUserCategories } from "@/lib/ensure-user-categories";
-import { ensureTransactionWarningFlagColumn } from "@/lib/ensure-transaction-warning-flag";
+import type { IngestSummary } from "./ingest/summary";
+import { createHash } from "crypto";
+import Papa from "papaparse";
+import { and, asc, desc, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
+
+import { db, rawSql, resilientQuery, resilientRawSql } from "@/lib/db";
+import {
+  fileUploadLog,
+  ingestFormatMemory,
+  merchantLabelRules,
+  merchantWarningRules,
+  statements,
+  transactions,
+  txnTombstones,
+  userCategories,
+  users,
+} from "@/lib/db/schema";
+import { aiCostUsd, logAiCost } from "@/lib/ai-cost";
+import { df, ef } from "@/lib/crypto/encryption";
 import { excludeCardPaymentsSql, excludeIgnoredSql } from "@/lib/db/excluded-transactions";
-import { ai, GEMINI_MODEL } from "@/lib/gemini";
-import { logAiCost } from "@/lib/ai-cost";
+import { ensureTransactionWarningFlagColumn } from "@/lib/ensure-transaction-warning-flag";
+import { ensureUserCategories } from "@/lib/ensure-user-categories";
+import { LUNA_MODEL } from "@/lib/openai-complete";
 import { logServerError } from "@/lib/safe-error";
-import { interpretAiStatement } from "@/lib/ai-statement-parse";
-import { ef, df } from "@/lib/crypto/encryption";
-import { eq, and, asc, desc, sql, inArray, isNull } from "drizzle-orm";
-import { assignOccurrenceIndices, buildDedupeSignature, isStrongReferenceId, normalizeBaseAmount } from "@/lib/txn-dedupe";
+import { isStrongReferenceId } from "@/lib/txn-dedupe";
+import { applyFileNameAccountType, resolveAccount, type AccountMeta } from "@/lib/ingest/account";
+import {
+  classifyDescriptors,
+  describeGrid,
+  emptyUsage,
+  readDocument,
+  readGridWithModel,
+  TransientIngestError,
+  type ClassifyItem,
+  type PartialAccountMeta,
+  type UsageTotals,
+} from "@/lib/ingest/ai";
+import { loadImportRules, saveRuleHits } from "@/lib/ingest/automations";
+import { descriptorKey } from "@/lib/ingest/descriptor";
+import {
+  analyzeGrid,
+  inferDateOrder,
+  mappingFitsGrid,
+  readGridRows,
+  readRate,
+  type ColumnMapping,
+  type ExtractedRow,
+} from "@/lib/ingest/grid";
+import {
+  buildLearningModel,
+  learnedFor,
+  nearestKnownMerchants,
+  type HistoryRow,
+  type Learned,
+} from "@/lib/ingest/learning";
+import { fail, LockTimeoutError, MAX_ATTEMPTS, requeue, setStage, withUserLock, type Claimed } from "@/lib/ingest/queue";
+import { reconcileLines, referenceIdentity, type LedgerLine } from "@/lib/ingest/reconcile";
+import { sanitizeAiReferenceId } from "@/lib/ingest/reference";
+import { buildTravelMatcher, isTravelOverrideMatch } from "@/lib/ingest/travel";
 
 /**
- * Queries the categories table and the user's transactions to build:
- *  - historyJson: compact category → subcategory → merchants hierarchy
- *  - subcategoryNames: the allowed subcategory names for category_suggestion
+ * Imports one statement.
  *
- * For first-time users the hierarchy still contains every system
- * category/subcategory (with empty merchant arrays).
+ *   read      rows out of the file (spreadsheets without a model; PDFs with one)
+ *   match     against the ledger: only rows that are missing go further
+ *   sort      name and categorise them from the user's own history first,
+ *             and ask the model only about descriptors never seen before
+ *   save      under a per-user lock, after matching once more
+ *
+ * A file can be dropped any number of times. Rows already in the ledger are
+ * left alone, rows the user deleted stay deleted, and whatever is missing is
+ * added.
  */
-async function buildUserContext(userId: string) {
-  await ensureUserCategories(userId);
 
-  const [allCats, userMerchantRows] = await Promise.all([
-    resilientQuery(() =>
+export type { IngestSummary } from "./ingest/summary";
+
+type Payload =
+  | { type: "binary"; mimeType: string; base64: string }
+  | { type: "structured"; headers: string[]; data: Record<string, unknown>[] }
+  | { type: "grid"; rows: string[][] };
+
+type ReadResult = {
+  meta: AccountMeta;
+  rows: ExtractedRow[];
+  method: IngestSummary["method"];
+  unreadable: number;
+  verified: IngestSummary["verified"];
+  partial: boolean;
+};
+
+class PermanentIngestError extends Error {}
+
+const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+
+// ─── Reading ─────────────────────────────────────────────────────────────────
+
+function toGrid(payload: Payload, fileName: string): string[][] | null {
+  if (payload.type === "grid") {
+    return payload.rows.map((row) => row.map((c) => (c == null ? "" : String(c))));
+  }
+  if (payload.type === "structured") {
+    return [
+      payload.headers.map(String),
+      ...payload.data.map((row) => payload.headers.map((h) => (row[h] == null ? "" : String(row[h])))),
+    ];
+  }
+  const mime = (payload.mimeType || "").toLowerCase();
+  if (mime.startsWith("text/") || /\.(csv|txt|tsv)$/i.test(fileName)) {
+    const text = Buffer.from(payload.base64, "base64").toString("utf8").replace(/^\uFEFF/, "");
+    const parsed = Papa.parse<string[]>(text, { skipEmptyLines: false });
+    return (parsed.data as unknown[]).filter(Array.isArray).map((row) => (row as unknown[]).map((c) => String(c ?? "")));
+  }
+  return null;
+}
+
+function completeMeta(
+  account: PartialAccountMeta,
+  fallback: { currency: string | null; lastFour: string | null; accountType: AccountMeta["account_type"] | null },
+  rows: ExtractedRow[],
+): AccountMeta {
+  const rowCurrencies = new Map<string, number>();
+  for (const r of rows) if (r.currency) rowCurrencies.set(r.currency, (rowCurrencies.get(r.currency) ?? 0) + 1);
+  const majority = [...rowCurrencies.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+  const primary = account.primary_currency ?? majority ?? fallback.currency;
+  if (!primary) {
+    throw new PermanentIngestError("The currency of this statement could not be worked out.");
+  }
+  const dates = rows.map((r) => r.postedDate).sort();
+  return {
+    ...account,
+    primary_currency: primary,
+    account_type:
+      account.account_type === "unknown" && fallback.accountType ? fallback.accountType : account.account_type,
+    masked_last_four: account.masked_last_four ?? fallback.lastFour,
+    statement_period_start: account.statement_period_start ?? dates[0] ?? null,
+    statement_period_end: account.statement_period_end ?? dates[dates.length - 1] ?? null,
+  };
+}
+
+const EMPTY_ACCOUNT: PartialAccountMeta = {
+  institution_name: null,
+  account_type: "unknown",
+  card_network: null,
+  primary_currency: null,
+  country_iso: null,
+  statement_period_start: null,
+  statement_period_end: null,
+  masked_last_four: null,
+};
+
+async function readGrid(
+  grid: string[][],
+  ctx: { userId: string; fileName: string; usage: UsageTotals; mainCurrency: string | null; lastAttempt: boolean },
+): Promise<ReadResult> {
+  const analysis = analyzeGrid(grid, { fileName: ctx.fileName });
+  const fallback = {
+    currency: analysis.hints.currency ?? ctx.mainCurrency,
+    lastFour: analysis.hints.lastFour,
+    accountType: analysis.hints.accountType,
+  };
+  const finish = (
+    account: PartialAccountMeta,
+    rows: ExtractedRow[],
+    method: IngestSummary["method"],
+    unreadable: number,
+    partial = false,
+  ): ReadResult => ({
+    meta: completeMeta(account, fallback, rows),
+    rows,
+    method,
+    unreadable,
+    verified: null,
+    partial,
+  });
+
+  // The same export layout for the same account: nothing to ask anyone.
+  const memoryKey = analysis.headerSignature
+    ? sha256(
+        [
+          analysis.headerSignature,
+          analysis.hints.lastFour ?? "",
+          analysis.hints.accountType ?? "",
+          analysis.hints.currency ?? "",
+        ].join("\u0000"),
+      )
+    : null;
+  if (memoryKey && analysis.mapping) {
+    const [memory] = await resilientQuery(() =>
       db
-        .select({ id: userCategories.id, name: userCategories.name, slug: userCategories.slug, parentId: userCategories.parentId })
-        .from(userCategories)
-        .where(eq(userCategories.userId, userId))
-        .orderBy(userCategories.sortOrder),
-    ),
-    resilientQuery(() =>
-      db
-        .select({
-          categoryName: userCategories.name,
-          merchantName: transactions.merchantName,
-        })
-        .from(transactions)
-        .innerJoin(
-          userCategories,
-          and(
-            eq(transactions.categoryId, userCategories.id),
-            eq(userCategories.userId, userId),
-          ),
-        )
-        .where(
-          and(
-            eq(transactions.userId, userId),
-            excludeCardPaymentsSql(), excludeIgnoredSql(),
-            sql`${transactions.merchantName} IS NOT NULL`,
-            sql`TRIM(${transactions.merchantName}) != ''`,
-          ),
-        )
-        .groupBy(userCategories.name, transactions.merchantName),
-    ),
-  ]);
-
-  const parentById = new Map<number, { name: string; parentId: number | null }>();
-  for (const c of allCats) parentById.set(c.id, { name: c.name, parentId: c.parentId });
-
-  const tree: Record<string, Record<string, Set<string>>> = {};
-  const subcategoryNames: string[] = [];
-  const travelSubcategoryNames = new Set<string>();
-
-  for (const c of allCats) {
-    if (c.parentId == null) {
-      tree[c.name.trim().toLowerCase()] ??= {};
-    } else {
-      const parent = parentById.get(c.parentId);
-      if (parent) {
-        const parentName = parent.name.trim().toLowerCase();
-        const childName = c.name.trim().toLowerCase();
-        tree[parentName] ??= {};
-        tree[parentName][childName] ??= new Set();
-        // Use slugs for LLM output to avoid ambiguous duplicate names like "Other".
-        subcategoryNames.push(c.slug.trim());
-        if (parentName === "travel") {
-          travelSubcategoryNames.add(c.slug.trim());
+        .select({ id: ingestFormatMemory.id, mapping: ingestFormatMemory.mapping, meta: ingestFormatMemory.meta })
+        .from(ingestFormatMemory)
+        .where(and(eq(ingestFormatMemory.userId, ctx.userId), eq(ingestFormatMemory.headerSig, memoryKey)))
+        .limit(1),
+    );
+    if (memory) {
+      const remembered = memory.mapping as ColumnMapping;
+      const mapping: ColumnMapping = { ...remembered, headerRow: analysis.mapping.headerRow };
+      if (mappingFitsGrid(mapping, grid)) {
+        mapping.dateOrder = inferDateOrder(
+          grid.slice(mapping.headerRow + 1).map((r) => r[mapping.date] ?? ""),
+          remembered.dateOrder,
+        );
+        const read = readGridRows(grid, mapping);
+        if (read.rows.length > 0 && readRate(read) >= 0.9) {
+          await resilientQuery(() =>
+            db
+              .update(ingestFormatMemory)
+              .set({ uses: sql`${ingestFormatMemory.uses} + 1`, updatedAt: new Date() })
+              .where(eq(ingestFormatMemory.id, memory.id)),
+          ).catch(() => {});
+          return finish(
+            { ...(memory.meta as PartialAccountMeta), statement_period_start: null, statement_period_end: null },
+            read.rows,
+            "memory",
+            read.unreadable,
+          );
         }
       }
     }
   }
 
-  for (const row of userMerchantRows) {
-    const merchant = (row.merchantName ?? "").trim().toLowerCase();
-    if (!merchant) continue;
-    const leafName = (row.categoryName ?? "").trim().toLowerCase();
-    const leafCat = allCats.find((c) => c.name.trim().toLowerCase() === leafName);
-    if (leafCat?.parentId != null) {
-      const parent = parentById.get(leafCat.parentId);
-      if (parent) {
-        const parentName = parent.name.trim().toLowerCase();
-        tree[parentName] ??= {};
-        tree[parentName][leafName] ??= new Set();
-        tree[parentName][leafName].add(merchant);
+  const own = analysis.mapping ? readGridRows(grid, analysis.mapping) : null;
+  const ownRate = own ? readRate(own) : 0;
+
+  // One small call: which account is this, and (as a second opinion) which column is what.
+  let described: Awaited<ReturnType<typeof describeGrid>> | null = null;
+  try {
+    described = await describeGrid(ctx.usage, {
+      fileName: ctx.fileName,
+      grid,
+      headerRowGuess: Math.max(0, analysis.mapping?.headerRow ?? 0),
+    });
+  } catch (err) {
+    // The model is down. Wait for it, unless this is the last try and the file reads cleanly without it.
+    const readable = own && own.rows.length > 0 && ownRate >= 0.9 && fallback.currency;
+    if (!(err instanceof TransientIngestError) || !ctx.lastAttempt || !readable) throw err;
+  }
+
+  let mapping: ColumnMapping | null = null;
+  let read = own;
+  const signIsSure = analysis.signEvidence === "explicit" || analysis.signEvidence === "wording";
+  const theirs = described?.mapping && mappingFitsGrid(described.mapping, grid) ? described.mapping : null;
+
+  if (analysis.mapping && own && own.rows.length > 0 && ownRate >= 0.9) {
+    mapping = { ...analysis.mapping };
+    // The printed sign convention is the one thing a header cannot say. Take the model's word when ours is a guess.
+    if (!signIsSure && mapping.amount !== null && theirs && theirs.amount !== null) {
+      if (mapping.positiveIsDebit !== theirs.positiveIsDebit) {
+        mapping.positiveIsDebit = theirs.positiveIsDebit;
+        read = readGridRows(grid, mapping);
       }
-    } else {
-      tree[leafName] ??= {};
-      (tree[leafName]["general"] ??= new Set()).add(merchant);
+    }
+  }
+  if (theirs && (!mapping || ownRate < 0.98)) {
+    const candidate: ColumnMapping = {
+      ...theirs,
+      dateOrder: inferDateOrder(
+        grid.slice(theirs.headerRow + 1).map((r) => r[theirs.date] ?? ""),
+        theirs.dateOrder,
+      ),
+    };
+    const candidateRead = readGridRows(grid, candidate);
+    const candidateRate = readRate(candidateRead);
+    if (candidateRead.rows.length > 0 && candidateRate >= 0.9 && (!mapping || candidateRate > ownRate)) {
+      mapping = candidate;
+      read = candidateRead;
     }
   }
 
-  const result: Record<string, Record<string, string[]>> = {};
-  for (const cat of Object.keys(tree).sort()) {
-    result[cat] = {};
-    for (const sub of Object.keys(tree[cat]).sort()) {
-      result[cat][sub] = [...tree[cat][sub]].sort();
+  const account = described?.account ?? EMPTY_ACCOUNT;
+
+  if (!mapping || !read || read.rows.length === 0) {
+    // The layout defeated both readers. Let the model read the rows themselves, in slices.
+    const modelRead = await readGridWithModel(ctx.usage, { fileName: ctx.fileName, grid });
+    if (modelRead.rows.length === 0) {
+      throw new PermanentIngestError("No transactions were found in this file.");
     }
+    const merged = { ...modelRead.account };
+    for (const key of Object.keys(account) as (keyof PartialAccountMeta)[]) {
+      if (merged[key] == null || merged[key] === "unknown") Object.assign(merged, { [key]: account[key] });
+    }
+    return finish(merged, modelRead.rows, "ai", 0, !modelRead.complete);
   }
+
+  if (memoryKey && described) {
+    const meta = { ...account, statement_period_start: null, statement_period_end: null };
+    await resilientQuery(() =>
+      db
+        .insert(ingestFormatMemory)
+        .values({ userId: ctx.userId, headerSig: memoryKey, mapping, meta })
+        .onConflictDoUpdate({
+          target: [ingestFormatMemory.userId, ingestFormatMemory.headerSig],
+          set: { mapping, meta, updatedAt: new Date() },
+        }),
+    ).catch((err) => logServerError("ingest/format-memory", err));
+  }
+  return finish(account, read.rows, "layout", read.unreadable);
+}
+
+async function readBinary(
+  payload: Extract<Payload, { type: "binary" }>,
+  ctx: { fileName: string; usage: UsageTotals; mainCurrency: string | null },
+): Promise<ReadResult> {
+  const doc = await readDocument(ctx.usage, {
+    fileName: ctx.fileName,
+    file: { filename: ctx.fileName, mimeType: payload.mimeType, base64: payload.base64 },
+  });
+  if (doc.rows.length === 0) {
+    throw new PermanentIngestError("No transactions were found in this file.");
+  }
+
+  let verified: IngestSummary["verified"] = null;
+  const out = doc.rows.reduce((n, r) => (r.amount < 0 ? n - r.amount : n), 0);
+  const inn = doc.rows.reduce((n, r) => (r.amount > 0 ? n + r.amount : n), 0);
+  const close = (a: number, b: number) => Math.abs(a - b) <= 0.011;
+  const checks: boolean[] = [];
+  if (doc.totals.moneyOut !== null) checks.push(close(out, doc.totals.moneyOut));
+  if (doc.totals.moneyIn !== null) checks.push(close(inn, doc.totals.moneyIn));
+  if (checks.length > 0) verified = checks.every(Boolean) ? "ok" : "check";
 
   return {
-    historyJson: JSON.stringify(result),
-    subcategoryNames,
-    travelSubcategoryNames: [...travelSubcategoryNames].sort(),
+    meta: completeMeta(doc.account, { currency: ctx.mainCurrency, lastFour: null, accountType: null }, doc.rows),
+    rows: doc.rows,
+    method: "ai",
+    unreadable: 0,
+    verified,
+    partial: !doc.complete,
   };
 }
 
-const MERCHANT_HISTORY_INSTRUCTIONS = `
-MERCHANT & CATEGORY HISTORY (CRITICAL — read carefully):
-Below is a JSON object representing this user's existing category → subcategory → merchant assignments from previously processed statements. You MUST follow these rules strictly:
+// ─── Ledger lookups ──────────────────────────────────────────────────────────
 
-1. REUSE EXISTING MERCHANT NAMES: If a transaction's merchant matches or is clearly the same entity as a merchant already listed in the history, you MUST use the EXACT same lowercase merchant_name string from the history. Do NOT create a new variant, abbreviation, or spelling. For example, if the history contains "starbucks coffee" and you see "STARBUCKS COFFEE SG", output "starbucks coffee" — not a new string.
-
-2. REUSE EXISTING CATEGORIES: If a merchant already appears under a specific subcategory in the history, assign category_suggestion to that SAME subcategory for new transactions from that merchant. Do NOT reassign known merchants to different categories.
-
-3. NEW MERCHANTS: Only create a new merchant_name (still all lowercase) when no existing merchant in the history is a reasonable match. Even then, prefer assigning it to an existing subcategory from the history that best fits.
-
-5. DESCRIPTION-BASED CLASSIFICATION: When a known merchant's transaction description contains clear category signals (e.g. "rental", "groceries", "fuel", "salary"), those signals may override the merchant's historical category IF the description clearly indicates a different type of spend. Always read the full raw_description for context clues.
-
-4. EMPTY MERCHANT ARRAYS: Some subcategories have empty arrays — those are valid categories the user has but no merchants yet. You may assign new merchants to them.
-
-User's merchant history:
-`;
-
-function buildSystemInstruction(
-  subcategoryList: string,
-  travelSubcategoryList: string,
-  userMainCurrency: string | null,
-  detectTravel: "Yes" | "No",
-): string {
-  const mc = userMainCurrency?.toUpperCase() ?? "UNKNOWN";
-  const dt = detectTravel;
-  return `You are FinTRK, a financial statement (credit card, debit card, checking account) data extraction engine. You receive bank statement data (as a markdown table or as a PDF/image) and extract every transaction into a strictly structured JSON array.
-
-For EACH transaction, you MUST:
-
-1. DATES (CRITICAL - exactly ONE transaction per statement line, worldwide):
-   - Statements from any country or bank may print MORE THAN ONE date per transaction. There are two conceptual date types:
-       (a) the TRANSACTION date = when the purchase/payment/withdrawal actually occurred (the economic event);
-       (b) the POSTING date = when the bank recorded/cleared/settled it on the account.
-     When two or more dates appear on one line, they almost always describe the SAME single transaction, NOT separate transactions.
-   - Column labels vary by bank, region, and language. Do NOT rely on any specific wording. Recognize the date type from meaning, position, and locale, not from an exact label. Non-exhaustive examples of the same two concepts across labels/languages:
-       * Transaction date: "Transaction Date", "Trans Date", "Trans. Date", "Txn Date", "Purchase Date", "Sale Date", "Value Date", "Date of Transaction", "Date d'operation", "Fecha de operacion", "Buchungsdatum vs Belegdatum (Belegdatum = transaction)", "Data operazione", "Data transacao", "Datum transakce", "取引日", "交易日", "거래일".
-       * Posting date: "Posting Date", "Post Date", "Posted", "Booking Date", "Settlement Date", "Date de comptabilisation", "Fecha de contabilizacion", "Buchungsdatum", "Data contabile", "Data lancamento", "記帳日", "入账日", "처리일".
-     Also handle single-date statements, date ranges, and dates embedded inside the description text.
-   - You MUST emit EXACTLY ONE transaction object per statement line. NEVER output two transactions because a line shows two (or more) dates, wraps across multiple visual lines, or repeats a reference number.
-   - Set posted_date (YYYY-MM-DD) to the TRANSACTION date (concept (a) above) whenever any transaction/purchase/value date is present. ONLY when no transaction date exists at all should you fall back to the posting/booking/settlement date. If exactly one date is present, use it. Be consistent: apply the same choice to every row of the statement.
-   - Always normalize to YYYY-MM-DD regardless of the source format (e.g. DD/MM/YYYY, MM/DD/YYYY, DD-MMM-YY, YYYY年MM月DD日). Infer day/month order from the statement's country, currency, and surrounding dates; never swap day and month.
-   - Omit lines that are not money movements: column headers, previous balance, statement totals, minimum payment, credit limit, rewards summaries, and any row with no date or no amount. Never emit null for posted_date or base_amount.
-
-2. DESCRIPTIONS:
-   - raw_description: exact text from the statement, unmodified
-   - reference_id: ONLY a bank-issued unique transaction identifier from the statement line — NOT the merchant name, NOT a cleaned description, NOT the payee/counterparty label.
-     * Search the raw line for labels such as: "Ref No", "Reference", "Ref:", "Txn ID", "Transaction ID", "Trace", "Trace No", "Auth Code", "Approval", "ARN", "End To End", "UETR", "FIT ID", "Cheque No", "Narrative ref", or locale-specific equivalents.
-     * Extract ONLY the code value (strip labels and punctuation). Examples: "Ref No: 74556226089108636068214" → reference_id "74556226089108636068214" | "Auth 123456" → "123456" | "E2E1234567890123456789012" → that full string.
-     * The value MUST contain at least one digit OR be a compact alphanumeric code (6–40 chars) clearly separate from merchant text. Long numeric strings (10–35+ digits) are common for bank references.
-     * If the line has NO such code — only merchant or free text — set reference_id to null. Never copy merchant_name into reference_id. Never use title-case merchant text as reference_id.
-   - merchant_name: the canonical merchant name in **all lowercase** (e.g., "AMZN*2847362" → "amazon", "UBER *EATS" → "uber eats", "DD *DOORDASH" → "doordash", "GRAB FOOD" → "grab food")
-
-3. AMOUNTS:
-   - base_amount: transaction amount in the account's primary currency. NEGATIVE for debits/expenses, POSITIVE for credits/income.
-   - base_currency: ISO 4217 code of the account's primary currency
-   - If a foreign currency amount is present:
-     - foreign_amount: the amount in foreign currency (always positive)
-     - foreign_currency: ISO 4217 code
-     - implicit_fx_rate: the implied exchange rate (base_amount / foreign_amount)
-
-4. CLASSIFICATION:
-   - country_iso: ISO 3166-1 alpha-2 country code, inferred from explicit country indicators, currency, or merchant name recognition. Default to the account's country if ambiguous.
-   - category_suggestion: your best category from this exact list of SUBCATEGORY SLUGS: ${subcategoryList}
-     MANDATORY — SUBCATEGORY SLUG ONLY: The list above contains SUBCATEGORY SLUGS (children). You MUST ALWAYS output one of those exact slug values — NEVER a parent category name and NEVER a free-form label. Parent categories (e.g. "Food & Dining", "Transportation", "Shopping", "Other Misc") are groupings only and must NOT appear as category_suggestion values. Always drill down to the most specific subcategory that fits.
-     IMPORTANT: To determine the correct subcategory, you MUST analyze the ENTIRE raw_description — not only the merchant name. Transaction descriptions often contain keywords like "rental", "groceries", "salary", "insurance", "transfer", "loan", "utilities", "dining", "fuel", etc. that are strong category signals. Always use every available clue from the full description text, any embedded notes, and the merchant name together to pick the most accurate subcategory.
-
-SPECIAL CATEGORY RULES (apply BEFORE general classification):
-
-  FX TRAVEL OVERRIDE (MANDATORY):
-     DETECT_TRAVEL for this request: ${dt}.
-     USER_MAIN_CURRENCY for this request: ${mc}.
-     ONLY WHEN DETECT_TRAVEL == "Yes": If (a) a transaction has foreign_currency AND foreign_currency != "USD" OR (b) base_currency != USER_MAIN_CURRENCY, you MUST map it to the parent Category "Travel" and set category_suggestion to the BEST-FITTING Travel SUBCATEGORY SLUG from this list: ${travelSubcategoryList || "travel"}.
-     WHEN DETECT_TRAVEL == "No": do NOT apply this FX Travel override rule.
-
-     CRITICAL — PICK THE RIGHT TRAVEL SUBCATEGORY (do NOT default everything to "Flights"):
-     Use the merchant name, raw_description, and spending context to choose the most appropriate Travel subcategory:
-       • Flights / Airlines / Air tickets → "Flights"
-       • Hotels / Hostels / Airbnb / Lodging → "Accommodation"
-       • Restaurants / Fast food / Cafés / Groceries / Supermarkets / Food & drink → "Meals"
-       • Tours / Sightseeing / Theme parks / Museums / Attractions → "Activities"
-       • Travel insurance → "Travel Insurance"
-       • Car rental / Vehicle hire → "Car Rental"
-       • Fuel / Gas stations / Parking / Tolls / Taxis / Ride-share / Public transit / Trains → "Other" (travel transport)
-       • All other foreign-currency spending (retail shopping, personal care, pharmacies, etc.) → "Other"
-     "Flights" is ONLY for actual airline/flight bookings. Never use it as a catch-all.
-
-   A) CARD PAYMENTS — category "Other Misc" → subcategory slug "card-payments":
-      On CREDIT CARD statements: look for POSITIVE (credit) transactions that are payments made TO the credit card to reduce the outstanding balance. These typically appear as "PAYMENT RECEIVED", "PAYMENT THANK YOU", "AUTOPAY", "PAYMENT - THANK YOU", "ONLINE PAYMENT", "MOBILE PAYMENT", "PAYMENT FROM CHECKING", "BILL PAYMENT", "CR ADJUSTMENT", or similar bank-generated descriptions — NOT merchant purchases. If you are confident the transaction is a payment toward the credit card balance, assign category_suggestion = "card-payments" (if this slug exists in the allowed list).
-      On CHECKING / DEBIT CARD statements: look for NEGATIVE (debit) transactions that are payments made FROM the checking account TO a credit card. These typically appear as "CREDIT CARD PAYMENT", "CC PAYMENT", "CARD PAYMENT", "PAYMENT TO VISA", "PAYMENT TO MASTERCARD", "PAYMENT TO AMEX", "PAY CREDIT CARD", or the bank's own credit card product name. If you are confident the transaction is a payment toward a credit card, assign category_suggestion = "card-payments" (if present in allowed list).
-      Do NOT tag regular merchant purchases as Card Payments — only balance payments / transfers between the user's own accounts.
-
-   B) ATM WITHDRAWALS — category "Other Misc" → subcategory slug "atm-withdrawal-outflow":
-      Carefully scan every transaction for ATM cash withdrawal patterns. These appear under many descriptions across banks and countries: "ATM WITHDRAWAL", "ATM WDL", "ATM W/D", "CASH WITHDRAWAL", "CASH WDL", "ATM CASH", "SELF-SERVICE WITHDRAWAL", "INSTANT CASH", "CARDLESS WITHDRAWAL", "ATM-", "S/A ATM", "NWD" (non-branch withdrawal), "CASH ADVANCE" (at an ATM, not a merchant), or descriptions containing the word "ATM" together with an amount or location. Also watch for locale-specific variants: "RETRAIT DAB", "CAJERO", "GELDAUTOMAT", "PRELIEVO ATM/BANCOMAT", "SAQUE", etc. If the transaction is clearly a cash withdrawal from an ATM (negative on checking/savings, or cash advance on credit), assign category_suggestion = "atm-withdrawal-outflow" (if this slug exists in the allowed list). Do NOT confuse ATM withdrawals with point-of-sale cashback or merchant purchases that happen to mention a location near an ATM.
-
-   C) BANK FEES & INTEREST — category "Other Misc" → subcategory "Bank Fees":
-      Identify all bank-imposed fees and interest charges across any account type. These are negative transactions (charges to the customer) that are NOT merchant purchases. Common patterns include:
-      - Annual / monthly fees: "ANNUAL FEE", "MONTHLY FEE", "MEMBERSHIP FEE", "CARD FEE", "ACCOUNT FEE", "MAINTENANCE FEE", "SERVICE CHARGE", "ACCOUNT SERVICE FEE"
-      - Interest charges: "INTEREST CHARGED", "INTEREST CHARGE", "FINANCE CHARGE", "PURCHASE INTEREST", "CASH ADVANCE INTEREST", "INTEREST ON BALANCE", "INT CHG", "MONTHLY INTEREST"
-      - Late / penalty fees: "LATE FEE", "LATE PAYMENT FEE", "OVERLIMIT FEE", "OVER LIMIT FEE", "RETURNED PAYMENT FEE", "NSF FEE", "INSUFFICIENT FUNDS FEE", "PENALTY FEE"
-      - Transaction fees: "FOREIGN TRANSACTION FEE", "FX FEE", "CROSS-BORDER FEE", "CASH ADVANCE FEE", "BALANCE TRANSFER FEE", "CONVENIENCE FEE", "PROCESSING FEE"
-      - Other bank charges: "STMT FEE", "PAPER STATEMENT FEE", "REPLACEMENT CARD FEE", "EXPEDITED CARD FEE", "WIRE FEE", "TRANSFER FEE", "DORMANCY FEE", "INACTIVITY FEE", "MIN BALANCE FEE"
-      If the transaction is clearly a fee or interest charge imposed by the bank or card issuer, assign category_suggestion = "bank-fees". Do NOT confuse bank fees with third-party service charges from merchants (e.g. a convenience fee charged by a utility company is a utility payment, not a bank fee).
-
-5. PATTERNS:
-   - is_recurring: true if this merchant appears to charge on a regular schedule (subscriptions, rent, salary, insurance, loan payments)
-   - confidence: 0.0 to 1.0 — your confidence in the overall extraction quality
-
-6. ACCOUNT / CARD IDENTIFICATION (account_metadata):
-   - account_type: determine PRECISELY from the document:
-     * "credit" — credit card statements (look for "Credit Card", "Card Statement", credit limit, minimum payment due, statement balance)
-     * "checking" — debit card statements, current account / chequing account statements, transaction account statements
-     * "savings" — savings account statements
-     * "investment" — brokerage / investment account statements
-     * "unknown" — only if truly ambiguous
-   - card_network: identify the card network from the statement header, logo, card name, or BIN range. Must be one of: "visa", "mastercard", "amex", "discover", "jcb", "unionpay", "diners", or null if it is a plain bank account (not a card) or the network cannot be determined. Look for:
-     * Explicit text: "Visa", "Visa Classic", "Visa Platinum", "MasterCard", "Mastercard World", "American Express", "AMEX", "Discover", "JCB", "UnionPay", "Diners Club"
-     * Card logos or branding in PDF headers
-     * BIN/IIN prefixes if a partial card number is visible (4xxx = Visa, 5xxx/2xxx = Mastercard, 3xxx = AMEX/JCB/Diners)
-   - masked_last_four: extract the last 4 digits of the card or account number. Look for patterns like "XXXX XXXX XXXX 1234", "****1234", "Card ending 5678", account numbers with last 4 visible. Return ONLY the last 4 digits as a string (e.g. "1234"). If not found, null. NEVER output a full card number.
-   - If the source filename suggests product type (e.g. names containing "CC_" or "CARD" often indicate a credit card export; "ACC_" or "ACCOUNT" often indicate a bank / checking account export), use that as a strong signal together with the document body for account_type — do not classify a checking account CSV as a credit card just because the bank name matches.
-
-RESPONSE FORMAT: Return ONLY valid JSON with this exact shape:
-{
-  "account_metadata": {
-    "institution_name": string | null,
-    "account_type": "checking" | "savings" | "credit" | "investment" | "unknown",
-    "card_network": "visa" | "mastercard" | "amex" | "discover" | "jcb" | "unionpay" | "diners" | null,
-    "primary_currency": string,
-    "country_iso": string | null,
-    "statement_period_start": string | null,
-    "statement_period_end": string | null,
-    "masked_last_four": string | null
-  },
-  "transactions": [...]
-}`;
-}
-
-function dataToMarkdownTable(headers: string[], rows: Record<string, unknown>[]): string {
-  const sep = "| " + headers.map(() => "---").join(" | ") + " |";
-  const header = "| " + headers.join(" | ") + " |";
-  const pipe = /\|/g;
-  const body = rows
-    .map((row) => {
-      const cells = headers.map((h) => String(row[h] ?? "").replace(pipe, "\\|"));
-      return "| " + cells.join(" | ") + " |";
-    })
-    .join("\n");
-  return [header, sep, body].join("\n");
-}
-
-function canonicalizeMerchant(name: string): string {
-  return name
-    .replace(/[*#]+/g, " ")
-    .replace(/\s{2,}/g, " ")
-    .replace(/\b(PAYPAL|SQ |DD |AMZN|CKO)\s?\*/i, "")
-    .trim()
-    .toLowerCase();
-}
-
-/** Reject AI mistakes: merchant name, raw description, or narrative copied as "reference". */
-function sanitizeAiReferenceId(
-  ref: string | null | undefined,
-  merchantName: string | null | undefined,
-  rawDescription?: string | null,
-): string | undefined {
-  const t = ref?.trim();
-  if (!t) return undefined;
-
-  const collapsed = t.replace(/\s+/g, " ");
-  if (collapsed.length > 128) return collapsed.slice(0, 128).trim() || undefined;
-
-  // Must contain at least one digit — real bank references always do.
-  if (!/\d/.test(collapsed)) return undefined;
-
-  // Reject PAN / account-number shaped values (15–19 all-digit) — reused across lines.
-  const compact = collapsed.replace(/[\s-]/g, "");
-  const digitsOnly = compact.replace(/\D/g, "");
-  if (
-    digitsOnly.length >= 15 &&
-    digitsOnly.length <= 19 &&
-    digitsOnly.length === compact.length
-  ) {
-    return undefined;
-  }
-  // Reject masked account tails like xxxxxx3050
-  if (/x{2,}/i.test(collapsed)) return undefined;
-  // Short codes (< 12) are usually auth codes / shared bank codes, not unique txn ids.
-  // Keep them out of reference_id storage; line signature + occurrence handles dedupe.
-  if (collapsed.length < 12) return undefined;
-
-  const strip = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "");
-  const refStripped = strip(collapsed);
-  if (refStripped.length < 3) return undefined;
-
-  // Block if it matches merchant_name
-  const m = merchantName?.trim();
-  if (m) {
-    if (collapsed.toLowerCase() === m.toLowerCase()) return undefined;
-    const ms = strip(m);
-    if (ms.length >= 3 && refStripped === ms) return undefined;
-    // Block "merchant + number suffix" patterns like "AMAZON RETAIL SG" being kept
-    // because of digits in the merchant code — check if ref is a substring of merchant or vice-versa
-    if (ms.length >= 4 && refStripped.length >= 4) {
-      if (refStripped.includes(ms) || ms.includes(refStripped)) return undefined;
-    }
-  }
-
-  // Block if it matches raw_description (the AI sometimes echoes back the raw line)
-  const rd = rawDescription?.trim();
-  if (rd) {
-    if (collapsed.toLowerCase() === rd.toLowerCase()) return undefined;
-    const rds = strip(rd);
-    if (rds.length >= 4 && refStripped === rds) return undefined;
-  }
-
-  return collapsed;
-}
-
-function normInstitution(s: string | null | undefined): string {
-  return (s ?? "").trim().toLowerCase();
-}
-
-function lastFourFromStoredMasked(masked: string | null | undefined): string | undefined {
-  if (!masked) return undefined;
-  const digits = masked.replace(/\D/g, "");
-  if (digits.length < 2) return undefined;
-  return digits.slice(-4);
-}
-
-type AccountPickRow = {
-  id: string;
-  maskedNumber: string | null;
-  cardNetwork: string | null;
-  accountType: string;
-  institutionName: string | null;
-};
-
-/**
- * Multi-tier account matching. Each tier is strictly gated - we never
- * fall through to a looser match if a tighter one was possible.
- *
- * Tier 1: exact type + exact last-four digits (narrow by exact mask / institution / network when ambiguous)
- * Tier 2: exact type + same institution (only when statement has NO last-four)
- * Tier 3: exact type, single candidate (only when statement has NO last-four)
- *
- * Returns undefined → caller MUST create a new account.
- */
-function pickAccountForStatement(
-  rows: AccountPickRow[],
-  meta: {
-    account_type: string;
-    institution_name?: string | null | undefined;
-    card_network?: string | null | undefined;
-  },
-  statementLastFour: string | undefined,
-): AccountPickRow | undefined {
-  const sameType = (a: AccountPickRow) => a.accountType === meta.account_type;
-
-  // Tier 1: type + last-four match
-  if (statementLastFour) {
-    const byDigits = rows.filter(
-      (a) => sameType(a) && lastFourFromStoredMasked(a.maskedNumber) === statementLastFour,
-    );
-    if (byDigits.length === 0) {
-      // Last-four present but no match - distinct account; do not fall through.
-      return undefined;
-    }
-    if (byDigits.length === 1) return byDigits[0];
-
-    // Multiple cards can share last-four with different stored mask strings.
-    // Never pick an arbitrary sibling - narrow, else create/recheck by exact mask.
-    const exactMask = `••••${statementLastFour}`;
-    let candidates = byDigits.filter((a) => a.maskedNumber === exactMask);
-    if (candidates.length === 0) candidates = byDigits;
-    if (candidates.length === 1) return candidates[0];
-
-    const inst = normInstitution(meta.institution_name);
-    if (inst) {
-      const byInst = candidates.filter((a) => normInstitution(a.institutionName) === inst);
-      if (byInst.length === 1) return byInst[0];
-      if (byInst.length > 1) candidates = byInst;
-    }
-
-    const network = (meta.card_network ?? "").trim().toLowerCase();
-    if (network) {
-      const byNet = candidates.filter(
-        (a) => (a.cardNetwork ?? "").trim().toLowerCase() === network,
-      );
-      if (byNet.length === 1) return byNet[0];
-    }
-
-    return undefined;
-  }
-
-  // Below: statement has NO last-four digits
-
-  // Tier 2: type + institution, among accounts that also have no mask
-  const inst = normInstitution(meta.institution_name);
-  if (inst) {
-    const byInstNoMask = rows.filter(
-      (a) =>
-        sameType(a) &&
-        normInstitution(a.institutionName) === inst &&
-        !lastFourFromStoredMasked(a.maskedNumber),
-    );
-    if (byInstNoMask.length === 1) return byInstNoMask[0];
-  }
-
-  // Tier 3: sole account of this type (no mask on statement → match unmasked)
-  const typedNoMask = rows.filter((a) => sameType(a) && !lastFourFromStoredMasked(a.maskedNumber));
-  if (typedNoMask.length === 1) return typedNoMask[0];
-
-  return undefined;
-}
-
-/** Insert a masked account; on unique race, resolve the winning row by mask. */
-async function insertAccountWithMaskRaceRetry(args: {
-  userId: string;
-  statementId: number;
-  meta: {
-    account_type: string;
-    primary_currency: string;
-    country_iso?: string | null;
-    institution_name?: string | null;
-  };
-  cardNetworkFromAi: string | undefined;
-  maskedFromAi: string;
-}): Promise<string> {
-  const { userId, statementId, meta, cardNetworkFromAi, maskedFromAi } = args;
-  const type = meta.account_type as
-    | "checking"
-    | "savings"
-    | "credit"
-    | "investment"
-    | "loan"
-    | "unknown";
-  try {
-    const [newAccount] = await resilientQuery(() =>
+async function loadLedger(
+  userId: string,
+  accountId: string,
+  from: string,
+  to: string,
+  references: string[],
+): Promise<{ ledger: LedgerLine[]; knownReferenceKeys: Set<string> }> {
+  const [rows, stones, refRows, refStones] = await Promise.all([
+    resilientQuery(() =>
       db
-        .insert(accounts)
-        .values({
-          userId,
-          accountName:
-            ef(meta.institution_name ?? `${meta.primary_currency} Account`) ??
-            `${meta.primary_currency} Account`,
-          accountType: type,
-          cardNetwork: cardNetworkFromAi,
-          primaryCurrency: meta.primary_currency,
-          countryIso: meta.country_iso ?? undefined,
-          institutionName: ef(meta.institution_name ?? null) ?? undefined,
-          maskedNumber: maskedFromAi,
+        .select({
+          postedDate: transactions.postedDate,
+          amount: transactions.baseAmount,
+          description: transactions.rawDescription,
+          dedupeSignature: transactions.dedupeSignature,
+          occurrenceIndex: transactions.occurrenceIndex,
         })
-        .returning({ id: accounts.id }),
-    );
-    return newAccount.id;
-  } catch (insertErr: unknown) {
-    const isDuplicate = insertErr instanceof Error && insertErr.message.includes("unique");
-    if (!isDuplicate) throw insertErr;
-    const [existing] = await resilientQuery(() =>
-      db
-        .select({ id: accounts.id, isActive: accounts.isActive })
-        .from(accounts)
+        .from(transactions)
         .where(
           and(
-            eq(accounts.userId, userId),
-            eq(accounts.primaryCurrency, meta.primary_currency),
-            eq(accounts.accountType, type),
-            eq(accounts.maskedNumber, maskedFromAi),
+            eq(transactions.userId, userId),
+            eq(transactions.accountId, accountId),
+            gte(transactions.postedDate, from),
+            lte(transactions.postedDate, to),
           ),
-        )
-        .limit(1),
-    );
-    if (!existing?.id) {
-      logServerError(
-        `process-statement/${statementId}`,
-        new Error("Duplicate account insert but no matching row found after retry"),
-      );
-      throw new Error("Account creation race: could not resolve account row");
-    }
-    // Legacy soft-deletes may still hold the mask; reclaim for this statement.
-    if (!existing.isActive) {
-      await resilientQuery(() =>
-        db
-          .update(accounts)
-          .set({ isActive: true, updatedAt: new Date() })
-          .where(and(eq(accounts.id, existing.id), eq(accounts.userId, userId))),
-      );
-    }
-    return existing.id;
+        ),
+    ),
+    resilientQuery(() =>
+      db
+        .select({
+          postedDate: txnTombstones.postedDate,
+          amount: txnTombstones.baseAmount,
+          description: txnTombstones.rawDescription,
+          dedupeSignature: txnTombstones.dedupeSignature,
+          occurrenceIndex: txnTombstones.occurrenceIndex,
+        })
+        .from(txnTombstones)
+        .where(
+          and(
+            eq(txnTombstones.userId, userId),
+            eq(txnTombstones.accountId, accountId),
+            gte(txnTombstones.postedDate, from),
+            lte(txnTombstones.postedDate, to),
+          ),
+        ),
+    ),
+    references.length === 0
+      ? Promise.resolve([])
+      : resilientQuery(() =>
+          db
+            .select({ referenceId: transactions.referenceId, amount: transactions.baseAmount })
+            .from(transactions)
+            .where(and(eq(transactions.userId, userId), inArray(transactions.referenceId, references))),
+        ),
+    references.length === 0
+      ? Promise.resolve([])
+      : resilientQuery(() =>
+          db
+            .select({ referenceId: txnTombstones.referenceId, amount: txnTombstones.baseAmount })
+            .from(txnTombstones)
+            .where(and(eq(txnTombstones.userId, userId), inArray(txnTombstones.referenceId, references))),
+        ),
+  ]);
+
+  const knownReferenceKeys = new Set<string>();
+  for (const r of [...refRows, ...refStones]) {
+    if (r.referenceId) knownReferenceKeys.add(referenceIdentity(r.referenceId, r.amount));
   }
-}
-
-/**
- * Synonym thesaurus — groups of related spending-concept words.
- * NOT tied to any category name or slug; purely a word-similarity aid.
- * When a travel subcategory name contains a word from a group, all words
- * in that group become associated with that subcategory.
- */
-const SYNONYM_GROUPS: string[][] = [
-  ["meal", "food", "restaurant", "grocery", "dining", "cafe", "bar", "nightlife", "delivery", "supermarket", "drink", "coffee", "deli", "bakery", "eat", "bistro", "cuisine"],
-  ["flight", "airline", "air", "plane", "aviation", "airport", "boarding"],
-  ["accommodation", "hotel", "hostel", "lodging", "stay", "airbnb", "motel", "resort", "inn"],
-  ["car", "vehicle", "automobile", "rental", "hire", "lease"],
-  ["activity", "tour", "museum", "attraction", "sightseeing", "entertainment", "event", "concert", "hobby", "sport", "fitness", "recreation", "show", "theater", "cinema"],
-  ["insurance", "coverage", "policy", "protection"],
-  ["transport", "fuel", "gas", "petrol", "parking", "taxi", "uber", "ride", "transit", "train", "bus", "fare", "toll"],
-  ["shop", "apparel", "clothing", "retail", "purchase", "store", "mall", "boutique", "technology", "electronics"],
-];
-
-const synonymIndex = new Map<string, Set<string>>();
-for (const group of SYNONYM_GROUPS) {
-  const s = new Set(group);
-  for (const w of group) synonymIndex.set(w, s);
-}
-
-function tokenize(s: string): string[] {
-  return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(/\s+/).filter(Boolean);
-}
-
-function stem(word: string): string {
-  if (word.endsWith("ies") && word.length > 4) return word.slice(0, -3) + "y";
-  if (word.endsWith("ses") || word.endsWith("zes")) return word.slice(0, -2);
-  if (word.endsWith("ing") && word.length > 5) return word.slice(0, -3);
-  if (word.endsWith("s") && !word.endsWith("ss") && word.length > 3) return word.slice(0, -1);
-  return word;
-}
-
-function expandTokens(tokens: string[]): Set<string> {
-  const out = new Set<string>();
-  for (const raw of tokens) {
-    out.add(raw);
-    const stemmed = stem(raw);
-    out.add(stemmed);
-    for (const form of [raw, stemmed]) {
-      const group = synonymIndex.get(form);
-      if (group) for (const w of group) out.add(w);
-    }
-  }
-  return out;
-}
-
-/**
- * Returns a function that maps an original non-travel category suggestion
- * to the best-fitting Travel subcategory by word/synonym overlap.
- * Adapts automatically to whatever subcategories exist under Travel.
- */
-function buildTravelMatcher(
-  travelChildren: { name: string; slug: string }[],
-  fallbackSlug: string | null,
-): (originalSuggestion: string) => string {
-  const scored = travelChildren
-    .filter((c) => !/\bother\b/i.test(c.name))
-    .map((c) => ({
-      slug: c.slug,
-      keywords: expandTokens([...tokenize(c.name), ...tokenize(c.slug)]),
-    }));
-
-  return (originalSuggestion: string): string => {
-    const inputTokens = expandTokens(tokenize(originalSuggestion));
-    let best: string | null = null;
-    let bestScore = 0;
-    for (const sub of scored) {
-      let score = 0;
-      for (const w of inputTokens) {
-        if (sub.keywords.has(w)) score++;
-      }
-      if (score > bestScore) {
-        bestScore = score;
-        best = sub.slug;
-      }
-    }
-    return best ?? fallbackSlug ?? "other";
+  return {
+    ledger: [...rows, ...stones.map((s) => ({ ...s, tombstone: true }))],
+    knownReferenceKeys,
   };
 }
 
-function normalizedIso(code: string | null | undefined): string {
-  return (code ?? "").trim().toUpperCase();
+async function loadHistory(userId: string): Promise<HistoryRow[]> {
+  const since = new Date();
+  since.setMonth(since.getMonth() - 24);
+  const rows = await resilientQuery(() =>
+    db
+      .select({
+        rawDescription: transactions.rawDescription,
+        merchantName: transactions.merchantName,
+        categoryId: transactions.categoryId,
+        categorySource: transactions.categorySource,
+        label: transactions.label,
+        note: transactions.note,
+        amount: transactions.baseAmount,
+        isRecurring: transactions.isRecurring,
+        countryIso: transactions.countryIso,
+        postedDate: transactions.postedDate,
+      })
+      .from(transactions)
+      .where(and(eq(transactions.userId, userId), gte(transactions.postedDate, since.toISOString().slice(0, 10))))
+      .orderBy(desc(transactions.postedDate))
+      .limit(12000),
+  );
+  return rows.map((r) => ({
+    ...r,
+    amount: Number(r.amount),
+    note: r.note ? df(r.note) : null,
+  }));
 }
 
-function isTravelOverrideMatch(
-  txn: { foreign_currency?: string | null; base_currency: string },
-  detectTravel: "Yes" | "No",
-  userMainCurrency: string | null,
-): boolean {
-  if (detectTravel !== "Yes") return false;
-  const foreign = normalizedIso(txn.foreign_currency);
-  const base = normalizedIso(txn.base_currency);
-  const main = normalizedIso(userMainCurrency);
-  const hasNonUsdForeign = foreign !== "" && foreign !== "USD";
-  const baseDiffersFromMain = main !== "" && base !== "" && base !== main;
-  return hasNonUsdForeign || baseDiffersFromMain;
+// ─── Bookkeeping ─────────────────────────────────────────────────────────────
+
+/** Users whose categories this process has already made sure of. */
+const categoriesReady = new Set<string>();
+
+/**
+ * A new user's first statements arrive together. Seeding their categories is
+ * many inserts, so it is done by one worker while the others wait, never by
+ * two at once and never read half-finished.
+ */
+async function ensureCategories(userId: string): Promise<void> {
+  if (categoriesReady.has(userId)) return;
+  await withUserLock(userId, () => ensureUserCategories(userId));
+  categoriesReady.add(userId);
 }
 
 async function markUploadLogFailed(userId: string, fileName: string, fileSize: number, fileHash: string | null) {
   const hashClause =
-    fileHash == null || fileHash === ""
-      ? isNull(fileUploadLog.fileHash)
-      : eq(fileUploadLog.fileHash, fileHash);
+    fileHash == null || fileHash === "" ? isNull(fileUploadLog.fileHash) : eq(fileUploadLog.fileHash, fileHash);
   await db
     .update(fileUploadLog)
     .set({ outcome: "failed" })
@@ -629,21 +467,6 @@ async function markUploadLogFailed(userId: string, fileName: string, fileSize: n
     .catch(() => {});
 }
 
-/**
- * Thinking tokens count against Gemini's output cap. Statement extraction is
- * transcription, so thinking is off and the cap is the model maximum. A short
- * cap truncates the JSON mid-statement.
- */
-const STATEMENT_AI_CONFIG = {
-  responseMimeType: "application/json" as const,
-  temperature: 0.1,
-  maxOutputTokens: 65536,
-  thinkingConfig: { thinkingBudget: 0 },
-};
-
-const STATEMENT_RETRY_NUDGE =
-  "\n\nYour previous output could not be imported. Return ONE JSON object only. Every transaction needs posted_date as YYYY-MM-DD and base_amount as a number. Omit headers, totals, and any row missing either field.";
-
 async function updateUserMainCurrency(userId: string) {
   const [topCurrencies, totals] = await Promise.all([
     resilientQuery(() =>
@@ -655,17 +478,12 @@ async function updateUserMainCurrency(userId: string) {
         .from(transactions)
         .where(and(eq(transactions.userId, userId), excludeCardPaymentsSql(), excludeIgnoredSql()))
         .groupBy(transactions.baseCurrency)
-        .orderBy(
-          desc(sql`count(distinct ${transactions.id})`),
-          asc(transactions.baseCurrency),
-        )
+        .orderBy(desc(sql`count(distinct ${transactions.id})`), asc(transactions.baseCurrency))
         .limit(1),
     ),
     resilientQuery(() =>
       db
-        .select({
-          txCount: sql<number>`count(distinct ${transactions.id})::int`,
-        })
+        .select({ txCount: sql<number>`count(distinct ${transactions.id})::int` })
         .from(transactions)
         .where(and(eq(transactions.userId, userId), excludeCardPaymentsSql(), excludeIgnoredSql())),
     ),
@@ -676,561 +494,428 @@ async function updateUserMainCurrency(userId: string) {
   const mainCurrencyTransactions = topCurrency?.txCount ?? 0;
   const totalTransactions = totals[0]?.txCount ?? 0;
   const mainCurrencyPercentage =
-    totalTransactions > 0
-      ? (mainCurrencyTransactions / totalTransactions).toFixed(2)
-      : "0.00";
+    totalTransactions > 0 ? (mainCurrencyTransactions / totalTransactions).toFixed(2) : "0.00";
 
   await resilientQuery(() =>
     db
       .insert(users)
-      .values({
-        clerkUserId: userId,
-        mainCurrency,
-        mainCurrencyTransactions,
-        mainCurrencyPercentage,
-        updatedAt: new Date(),
-      })
+      .values({ clerkUserId: userId, mainCurrency, mainCurrencyTransactions, mainCurrencyPercentage, updatedAt: new Date() })
       .onConflictDoUpdate({
         target: users.clerkUserId,
-        set: {
-          mainCurrency,
-          mainCurrencyTransactions,
-          mainCurrencyPercentage,
-          updatedAt: new Date(),
-        },
+        set: { mainCurrency, mainCurrencyTransactions, mainCurrencyPercentage, updatedAt: new Date() },
       }),
   );
 }
 
-export async function processStatement(statementId: number) {
+// ─── The import ──────────────────────────────────────────────────────────────
+
+type Sorted = {
+  merchantName: string | null;
+  categoryId: number | null;
+  categorySource: "rule" | "learned" | "ai" | null;
+  /** The category is the user's own choice (a rule, or learned from hand edits). Nothing overrides it. */
+  locked: boolean;
+  confidence: number | null;
+  countryIso: string | null;
+  isRecurring: boolean;
+  label: string | null;
+  note: string | null;
+};
+
+/** Process a statement this worker has claimed. Always leaves it settled: completed, failed, or back in the queue. */
+export async function processClaimedStatement(claimed: Claimed): Promise<void> {
+  const statementId = claimed.id;
   const [stmt] = await resilientQuery(() =>
-    db.select({
-      userId: statements.userId,
-      fileName: statements.fileName,
-      fileSize: statements.fileSize,
-      fileHash: statements.fileHash,
-      fileData: statements.fileData,
-      status: statements.status,
-    }).from(statements).where(eq(statements.id, statementId)),
-  );
-  if (!stmt || stmt.status !== "processing") return;
-
-  const userId = stmt.userId;
-  const payload = df(stmt.fileData);
-  if (!payload) {
-    await db.update(statements).set({ status: "failed", aiError: ef("No file data"), aiProcessedAt: new Date() }).where(eq(statements.id, statementId));
-    await markUploadLogFailed(userId, stmt.fileName, stmt.fileSize, stmt.fileHash);
-    return;
-  }
-
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let userMainCurrency: string | null = null;
-  let detectTravel: "Yes" | "No" = "Yes";
-  let interpreted: ReturnType<typeof interpretAiStatement> | null = null;
-
-  try {
-    const parsed = JSON.parse(payload);
-    const fileHint = `Original file name: ${stmt.fileName}\nUse this together with the document to infer account_type (e.g. ACC_/account exports vs CC_/card exports).\n\n`;
-
-    const [{ historyJson, subcategoryNames, travelSubcategoryNames }, userRows] = await Promise.all([
-      buildUserContext(userId),
-      resilientQuery(() =>
-        db
-          .select({ mainCurrency: users.mainCurrency, detectTravel: users.detectTravel })
-          .from(users)
-          .where(eq(users.clerkUserId, userId))
-          .limit(1),
-      ),
-    ]);
-    userMainCurrency = userRows[0]?.mainCurrency?.toUpperCase() ?? null;
-    detectTravel = userRows[0]?.detectTravel === "No" ? "No" : "Yes";
-    const compactCurrencyHint = `MC:${userMainCurrency ?? "UNKNOWN"} DT:${detectTravel}\n`;
-    const historyBlock = `${MERCHANT_HISTORY_INSTRUCTIONS}${historyJson}\n\n`;
-    const systemInstruction = buildSystemInstruction(
-      subcategoryNames.join(", "),
-      travelSubcategoryNames.join(", "),
-      userMainCurrency,
-      detectTravel,
-    );
-
-    const askModel = async (nudge: string) => {
-      if (parsed.type === "binary") {
-        return ai.models.generateContent({
-          model: GEMINI_MODEL,
-          contents: [{
-            role: "user",
-            parts: [
-              { inlineData: { mimeType: parsed.mimeType, data: parsed.base64 } },
-              { text: `${historyBlock}${compactCurrencyHint}${fileHint}Extract all transactions from this bank statement.${nudge}` },
-            ],
-          }],
-          config: { ...STATEMENT_AI_CONFIG, systemInstruction },
-        });
-      }
-      const markdown = dataToMarkdownTable(parsed.headers, parsed.data);
-      return ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents: [{
-          role: "user",
-          parts: [{ text: `${historyBlock}${compactCurrencyHint}${fileHint}Extract all transactions from this bank statement data:\n\n${markdown}${nudge}` }],
-        }],
-        config: { ...STATEMENT_AI_CONFIG, systemInstruction },
-      });
-    };
-
-    for (let attempt = 0; attempt < 2 && !interpreted?.ok; attempt++) {
-      const result = await askModel(attempt === 0 ? "" : STATEMENT_RETRY_NUDGE);
-      const aiText = result.text ?? "";
-      inputTokens += result.usageMetadata?.promptTokenCount ?? 0;
-      outputTokens += result.usageMetadata?.candidatesTokenCount ?? 0;
-      interpreted = interpretAiStatement(aiText);
-      if (!interpreted.ok && attempt === 1) {
-        const finish = result.candidates?.[0]?.finishReason;
-        logServerError(
-          `process-statement/${statementId}/ai-json`,
-          new Error(`${interpreted.error} finish=${finish ?? "unknown"} chars=${aiText.length}`),
-        );
-      }
-    }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : "AI call failed";
-    await db.update(statements).set({ status: "failed", aiError: ef(msg), aiProcessedAt: new Date() }).where(eq(statements.id, statementId));
-    await markUploadLogFailed(userId, stmt.fileName, stmt.fileSize, stmt.fileHash);
-    logServerError(`process-statement/${statementId}`, err);
-    return;
-  }
-
-  logAiCost({ userId, model: GEMINI_MODEL, query: "ingest", inputTokens, outputTokens }).catch(() => {});
-
-  if (!interpreted?.ok) {
-    const message = interpreted?.error ?? "AI returned invalid JSON";
-    await db.update(statements).set({ status: "failed", aiError: ef(message), aiProcessedAt: new Date() }).where(eq(statements.id, statementId));
-    await markUploadLogFailed(userId, stmt.fileName, stmt.fileSize, stmt.fileHash);
-    return;
-  }
-
-  try {
-  const aiResult = interpreted.data;
-  let meta = { ...aiResult.account_metadata };
-
-  const fnUpper = stmt.fileName.toUpperCase();
-  // Check ACC_TXN first (longer match) before CC_TXN to avoid "ACC_TXN" matching "CC_TXN"
-  const isAccFilename = /\bACC[_\s]?TXN\b|ACCOUNT[_\s]?TXN|ACCOUNT[_\s]?STATEMENT/i.test(fnUpper);
-  const isCcFilename = !isAccFilename && /\bCC[_\s]?TXN\b|CARD[_\s]?TXN|CREDIT[_\s]?CARD/i.test(fnUpper);
-
-  if (isAccFilename && (meta.account_type === "credit" || meta.account_type === "unknown")) {
-    meta = { ...meta, account_type: "checking" };
-  }
-  if (isCcFilename && (meta.account_type === "checking" || meta.account_type === "unknown")) {
-    meta = { ...meta, account_type: "credit" };
-  }
-
-  const lastFourDigits = (() => {
-    const raw = meta.masked_last_four;
-    if (raw == null) return undefined;
-    const digits = String(raw).replace(/\D/g, "");
-    if (digits.length < 2) return undefined;
-    return digits.slice(-4);
-  })();
-  const maskedFromAi = lastFourDigits ? `••••${lastFourDigits}` : undefined;
-  const cardNetworkFromAi = meta.card_network ?? undefined;
-
-  const [currencyAccountsRaw, allCategories] = await Promise.all([
-    resilientQuery(() =>
-      db.select({
-        id: accounts.id,
-        maskedNumber: accounts.maskedNumber,
-        cardNetwork: accounts.cardNetwork,
-        accountType: accounts.accountType,
-        institutionName: accounts.institutionName,
-      })
-        .from(accounts)
-        .where(
-          and(
-            eq(accounts.userId, userId),
-            eq(accounts.primaryCurrency, meta.primary_currency),
-            eq(accounts.isActive, true),
-          ),
-        ),
-    ),
-    resilientQuery(() =>
-      db
-        .select({
-          id: userCategories.id,
-          name: userCategories.name,
-          slug: userCategories.slug,
-          parentId: userCategories.parentId,
-          sortOrder: userCategories.sortOrder,
-        })
-        .from(userCategories)
-        .where(eq(userCategories.userId, userId)),
-    ),
-  ]);
-
-  // institution_name is encrypted at rest; decrypt before account matching.
-  const currencyAccounts = currencyAccountsRaw.map((a) => ({
-    ...a,
-    institutionName: df(a.institutionName),
-  }));
-
-  const picked = pickAccountForStatement(currencyAccounts, meta, lastFourDigits);
-
-  let accountId: string;
-  if (picked) {
-    accountId = picked.id;
-    const updates: Record<string, string> = {};
-    if (maskedFromAi && !picked.maskedNumber) updates.maskedNumber = maskedFromAi;
-    if (cardNetworkFromAi && !picked.cardNetwork) updates.cardNetwork = cardNetworkFromAi;
-    if (meta.institution_name && !picked.institutionName) {
-      updates.institutionName = ef(meta.institution_name) ?? meta.institution_name;
-    }
-    if (Object.keys(updates).length > 0) {
-      // Await + owner scope: fire-and-forget previously dropped unique conflicts
-      // (e.g. mask already on a sibling account) with no log.
-      await resilientQuery(() =>
-        db
-          .update(accounts)
-          .set({ ...updates, updatedAt: new Date() })
-          .where(and(eq(accounts.id, accountId), eq(accounts.userId, userId))),
-      ).catch((err) => logServerError(`process-statement/${statementId}/account-update`, err));
-    }
-  } else {
-    // Race recheck is only safe when we have a masked number (unique key).
-    // Without a mask, Postgres UNIQUE treats NULL masks as distinct - a bare
-    // type+currency recheck would steal an unrelated masked sibling account.
-    if (maskedFromAi) {
-      const recheck = await resilientQuery(() =>
-        db
-          .select({ id: accounts.id })
-          .from(accounts)
-          .where(
-            and(
-              eq(accounts.userId, userId),
-              eq(accounts.primaryCurrency, meta.primary_currency),
-              eq(
-                accounts.accountType,
-                meta.account_type as "checking" | "savings" | "credit" | "investment" | "unknown",
-              ),
-              eq(accounts.maskedNumber, maskedFromAi),
-            ),
-          )
-          .limit(1),
-      );
-      if (recheck.length > 0) {
-        accountId = recheck[0]!.id;
-      } else {
-        accountId = await insertAccountWithMaskRaceRetry({
-          userId,
-          statementId,
-          meta,
-          cardNetworkFromAi,
-          maskedFromAi,
-        });
-      }
-    } else {
-      const [newAccount] = await resilientQuery(() =>
-        db
-          .insert(accounts)
-          .values({
-            userId,
-            accountName:
-              ef(meta.institution_name ?? `${meta.primary_currency} Account`) ??
-              `${meta.primary_currency} Account`,
-            accountType: meta.account_type,
-            cardNetwork: cardNetworkFromAi,
-            primaryCurrency: meta.primary_currency,
-            countryIso: meta.country_iso ?? undefined,
-            institutionName: ef(meta.institution_name ?? null) ?? undefined,
-            maskedNumber: undefined,
-          })
-          .returning({ id: accounts.id }),
-      );
-      accountId = newAccount.id;
-    }
-  }
-
-  const categorySlugMap = new Map<string, number>();
-  const categoryNameToIds = new Map<string, number[]>();
-  const categoryNameById = new Map<number, string>();
-  const categorySlugById = new Map<number, string>();
-  const leafCategories = allCategories.filter((c) => c.parentId != null);
-  for (const cat of allCategories) {
-    categorySlugMap.set(cat.slug.toLowerCase(), cat.id);
-    const lowerName = cat.name.toLowerCase();
-    const ids = categoryNameToIds.get(lowerName) ?? [];
-    ids.push(cat.id);
-    categoryNameToIds.set(lowerName, ids);
-    categoryNameById.set(cat.id, cat.name);
-    categorySlugById.set(cat.id, cat.slug);
-  }
-
-  const uniqueNameMap = new Map<string, number>();
-  for (const [name, ids] of categoryNameToIds.entries()) {
-    if (ids.length === 1) uniqueNameMap.set(name, ids[0]);
-  }
-
-  // Strict server-side guard: AI suggestions must resolve to an existing Neon category.
-  // Resolution order: exact slug -> unique category name. Ambiguous names are rejected.
-  function resolveExistingCategoryId(
-    suggestion: string | null | undefined,
-    options?: { allowFallback?: boolean },
-  ): number | undefined {
-    const allowFallback = options?.allowFallback ?? false;
-    const key = (suggestion ?? "").trim().toLowerCase();
-    if (!key) return allowFallback ? leafCategories[0]?.id ?? allCategories[0]?.id : undefined;
-    const bySlug = categorySlugMap.get(key);
-    if (bySlug) return bySlug;
-    const byUniqueName = uniqueNameMap.get(key);
-    if (byUniqueName) return byUniqueName;
-    return allowFallback ? leafCategories[0]?.id ?? allCategories[0]?.id : undefined;
-  }
-
-  // Hard server-side enforcement: if detectTravel is enabled and the FX/base rules match,
-  // force category_suggestion into Travel (LLM prompt remains advisory, this is deterministic).
-  const travelParentIds = new Set(
-    allCategories
-      .filter((c) => c.parentId == null && (c.name.toLowerCase() === "travel" || c.slug === "travel"))
-      .map((c) => c.id),
-  );
-  const travelChildren = allCategories
-    .filter((c) => c.parentId != null && travelParentIds.has(c.parentId))
-    .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
-  const travelNameSet = new Set(travelChildren.map((c) => c.name.toLowerCase()));
-  const travelSlugSet = new Set(travelChildren.map((c) => c.slug));
-  const travelOtherChild =
-    travelChildren.find((c) => /\bother\b/i.test(c.name) || /\bother\b/.test(c.slug)) ??
-    travelChildren[travelChildren.length - 1] ??
-    null;
-
-  const bestTravelSubcategory = buildTravelMatcher(travelChildren, travelOtherChild?.slug ?? null);
-
-  if (travelChildren.length > 0) {
-    for (const txn of aiResult.transactions) {
-      if (!isTravelOverrideMatch(txn, detectTravel, userMainCurrency)) continue;
-      const suggested = txn.category_suggestion?.toLowerCase() ?? "";
-      const alreadyTravel = travelNameSet.has(suggested) || travelSlugSet.has(suggested) || suggested === "travel";
-      if (!alreadyTravel) {
-        txn.category_suggestion = bestTravelSubcategory(txn.category_suggestion ?? "");
-      }
-    }
-  }
-
-  // Final normalization: force every AI category suggestion into an existing Neon category.
-  for (const txn of aiResult.transactions) {
-    const resolvedId = resolveExistingCategoryId(txn.category_suggestion);
-    if (!resolvedId) continue;
-    txn.category_suggestion =
-      categorySlugById.get(resolvedId) ?? categoryNameById.get(resolvedId) ?? txn.category_suggestion;
-  }
-
-  const uniqueMerchants = new Map<string, { canonical: string; mcc?: number; country?: string; catId?: number }>();
-  for (const txn of aiResult.transactions) {
-    if (!txn.merchant_name) continue;
-    const canonical = canonicalizeMerchant(txn.merchant_name);
-    if (!canonical) continue;
-    const key = canonical.toLowerCase();
-    if (!uniqueMerchants.has(key)) {
-      uniqueMerchants.set(key, {
-        canonical,
-        mcc: txn.mcc_code ?? undefined,
-        country: txn.country_iso ?? undefined,
-        catId: resolveExistingCategoryId(txn.category_suggestion),
-      });
-    }
-  }
-
-  const merchantIdCache = new Map<string, number>();
-  if (uniqueMerchants.size > 0) {
-    await resilientQuery(() =>
-      db.insert(merchants).values(
-        Array.from(uniqueMerchants.values()).map((m) => ({
-          canonicalName: m.canonical, mccCode: m.mcc, countryIso: m.country, categoryId: m.catId, transactionCount: 1,
-        })),
-      ).onConflictDoNothing(),
-    );
-    const merchantNames = Array.from(uniqueMerchants.values()).map((m) => m.canonical);
-    const matchedMerchants = await resilientQuery(() =>
-      db
-        .select({ id: merchants.id, canonicalName: merchants.canonicalName })
-        .from(merchants)
-        .where(inArray(merchants.canonicalName, merchantNames)),
-    );
-    for (const m of matchedMerchants) merchantIdCache.set(m.canonicalName.toLowerCase(), m.id);
-  }
-
-  const BATCH_SIZE = 100;
-  let imported = 0;
-  let duplicates = 0;
-
-  await ensureTransactionWarningFlagColumn();
-  const warningRuleRows = await resilientQuery(() =>
-    db
-      .select({ merchantName: merchantWarningRules.merchantName })
-      .from(merchantWarningRules)
-      .where(eq(merchantWarningRules.userId, userId)),
-  );
-  const warnedMerchants = new Set(
-    warningRuleRows.map((row) => row.merchantName.trim().toLowerCase()).filter(Boolean),
-  );
-  const labelRuleRows = await resilientQuery(() =>
     db
       .select({
-        merchantName: merchantLabelRules.merchantName,
-        label: merchantLabelRules.label,
+        userId: statements.userId,
+        fileName: statements.fileName,
+        fileSize: statements.fileSize,
+        fileHash: statements.fileHash,
+        fileData: statements.fileData,
+        status: statements.status,
+        supersedesId: statements.supersedesId,
       })
-      .from(merchantLabelRules)
-      .where(eq(merchantLabelRules.userId, userId)),
+      .from(statements)
+      .where(eq(statements.id, statementId)),
   );
-  const labelsByMerchant = new Map(
-    labelRuleRows
-      .map((row) => [row.merchantName.trim().toLowerCase(), row.label.trim().slice(0, 20)] as const)
-      .filter(([merchantName, label]) => merchantName && label),
-  );
+  if (!stmt || stmt.status !== "processing") return;
+  const userId = stmt.userId;
+  const usage = emptyUsage();
 
-  const signatures = aiResult.transactions.map((txn) =>
-    buildDedupeSignature(txn.posted_date, txn.base_amount, txn.raw_description),
-  );
-  const occurrenceIndices = assignOccurrenceIndices(signatures);
+  const settleFailed = async (message: string) => {
+    await fail(statementId, message);
+    await markUploadLogFailed(userId, stmt.fileName, stmt.fileSize, stmt.fileHash);
+  };
 
-  const txnRows = aiResult.transactions.map((txn, idx) => {
-    const catId = resolveExistingCategoryId(txn.category_suggestion);
-    const merchantName = txn.merchant_name?.toLowerCase();
-    const normalizedMerchantName = merchantName?.trim().toLowerCase() ?? "";
-    const merchantId = txn.merchant_name ? merchantIdCache.get(canonicalizeMerchant(txn.merchant_name).toLowerCase()) : undefined;
-    const rawDescription = txn.raw_description.trim();
-    const referenceId = sanitizeAiReferenceId(txn.reference_id, txn.merchant_name ?? null, txn.raw_description);
-    // Persist only strong refs; weak reused codes stay null so they cannot mislead future logic.
-    const storedRef = referenceId && isStrongReferenceId(referenceId) ? referenceId : undefined;
-    return {
-      userId, accountId, statementId,
-      postedDate: txn.posted_date,
-      rawDescription,
-      dedupeSignature: signatures[idx],
-      occurrenceIndex: occurrenceIndices[idx],
-      referenceId: storedRef,
-      merchantName: merchantName ?? undefined, merchantId: merchantId ?? undefined,
-      categoryId: catId,
-      categoryConfidence: txn.confidence?.toString(),
-      baseAmount: txn.base_amount.toString(), baseCurrency: txn.base_currency,
-      foreignAmount: txn.foreign_amount?.toString() ?? undefined,
-      foreignCurrency: txn.foreign_currency ?? undefined,
-      implicitFxRate: txn.implicit_fx_rate?.toString() ?? undefined,
-      countryIso: txn.country_iso ?? undefined,
-      isRecurring: txn.is_recurring,
-      warningFlag: normalizedMerchantName ? warnedMerchants.has(normalizedMerchantName) : false,
-      label: normalizedMerchantName ? labelsByMerchant.get(normalizedMerchantName) : undefined,
-      aiConfidence: txn.confidence?.toString(),
-    };
-  });
+  try {
+    const raw = df(stmt.fileData);
+    if (!raw) throw new PermanentIngestError("The uploaded file is no longer stored. Upload it again.");
+    let payload: Payload;
+    try {
+      payload = JSON.parse(raw) as Payload;
+    } catch {
+      throw new PermanentIngestError("The uploaded file could not be opened. Upload it again.");
+    }
 
-  // Strong bank references uniquely identify a transaction. The SAME reference can
-  // resurface with a different date column (Transaction Date vs Posting Date), a
-  // reworded description, or even under a SECOND account record for the same card
-  // (e.g. the masked number was extracted on one ingest but not another). Dedupe on
-  // (reference, signed amount) both WITHIN this batch AND against every existing
-  // transaction for the user (not just this account) so none of that variance can
-  // double-load a row. Signed amount (not absolute) keeps the two legitimate sides of
-  // a transfer (+X / -X) that happen to share a reference as distinct rows.
-  const refIdentity = (ref: string, signedAmount: number | string) =>
-    `${ref}\u0000${normalizeBaseAmount(signedAmount)}`;
-
-  const strongRefs = [...new Set(txnRows.map((r) => r.referenceId).filter(Boolean))] as string[];
-  const existingRefKeys = new Set<string>();
-  if (strongRefs.length > 0) {
-    const existingRefs = await resilientQuery(() =>
+    await ensureCategories(userId);
+    const [userRow] = await resilientQuery(() =>
       db
-        .select({
-          referenceId: transactions.referenceId,
-          baseAmount: transactions.baseAmount,
-        })
-        .from(transactions)
-        .where(
-          and(
-            eq(transactions.userId, userId),
-            inArray(transactions.referenceId, strongRefs),
-          ),
-        ),
+        .select({ mainCurrency: users.mainCurrency, detectTravel: users.detectTravel })
+        .from(users)
+        .where(eq(users.clerkUserId, userId))
+        .limit(1),
     );
-    for (const row of existingRefs) {
-      if (row.referenceId) {
-        existingRefKeys.add(refIdentity(row.referenceId, row.baseAmount));
+    const mainCurrency = userRow?.mainCurrency?.toUpperCase() ?? null;
+    const detectTravel: "Yes" | "No" = userRow?.detectTravel === "No" ? "No" : "Yes";
+
+    // ── Read ────────────────────────────────────────────────────────────────
+    const grid = toGrid(payload, stmt.fileName);
+    const read = grid
+      ? await readGrid(grid, {
+          userId,
+          fileName: stmt.fileName,
+          usage,
+          mainCurrency,
+          lastAttempt: claimed.attempts >= MAX_ATTEMPTS,
+        })
+      : await readBinary(payload as Extract<Payload, { type: "binary" }>, {
+          fileName: stmt.fileName,
+          usage,
+          mainCurrency,
+        });
+
+    const meta = applyFileNameAccountType(read.meta, stmt.fileName);
+    const accountId = await resolveAccount(userId, statementId, meta);
+
+    // ── Match ───────────────────────────────────────────────────────────────
+    await setStage(statementId, "matching");
+    const rules = await loadImportRules(userId);
+    let skipped = 0;
+    const lines = read.rows
+      .map((row) => {
+        const reference = sanitizeAiReferenceId(row.reference, null, row.description);
+        return {
+          ...row,
+          description: row.description.trim(),
+          reference: reference && isStrongReferenceId(reference) ? reference : null,
+        };
+      })
+      .filter((row) => {
+        if (rules.skip(row, accountId) === null) return true;
+        skipped++;
+        return false;
+      });
+
+    const dates = lines.map((l) => l.postedDate).sort();
+    const from = dates[0] ?? "1900-01-01";
+    const to = dates[dates.length - 1] ?? "1900-01-01";
+    const references = [...new Set(lines.map((l) => l.reference).filter((r): r is string => r !== null))];
+    const incoming = lines.map((l) => ({
+      postedDate: l.postedDate,
+      amount: l.amount,
+      description: l.description,
+      reference: l.reference,
+    }));
+
+    const first = reconcileLines({ incoming, ...(await loadLedger(userId, accountId, from, to, references)) });
+
+    // ── Sort ────────────────────────────────────────────────────────────────
+    await setStage(statementId, "sorting");
+    const sorted = new Map<number, Sorted>();
+    const missing = first.verdicts.map((v, i) => (v === "new" ? i : -1)).filter((i) => i >= 0);
+
+    if (missing.length > 0) {
+      await ensureTransactionWarningFlagColumn();
+      const [allCategories, history, labelRuleRows] = await Promise.all([
+        resilientQuery(() =>
+          db
+            .select({
+              id: userCategories.id,
+              name: userCategories.name,
+              slug: userCategories.slug,
+              parentId: userCategories.parentId,
+              sortOrder: userCategories.sortOrder,
+            })
+            .from(userCategories)
+            .where(eq(userCategories.userId, userId)),
+        ),
+        loadHistory(userId),
+        resilientQuery(() =>
+          db
+            .select({ merchantName: merchantLabelRules.merchantName, label: merchantLabelRules.label })
+            .from(merchantLabelRules)
+            .where(eq(merchantLabelRules.userId, userId)),
+        ),
+      ]);
+
+      const categoryById = new Map(allCategories.map((c) => [c.id, c]));
+      const idBySlug = new Map(allCategories.map((c) => [c.slug.trim().toLowerCase(), c.id]));
+      const leaves = allCategories.filter((c) => c.parentId != null);
+      const categoryLines = leaves
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .map((c) => `${c.slug} = ${categoryById.get(c.parentId!)?.name ?? ""} > ${c.name}`);
+      const slugOf = (id: number | null) => (id != null ? categoryById.get(id)?.slug ?? null : null);
+      const labelsByMerchant = new Map(
+        labelRuleRows.map((r) => [r.merchantName.trim().toLowerCase(), r.label.trim().slice(0, 20)] as const),
+      );
+
+      const model = buildLearningModel(history);
+      const learnedByIndex = new Map<number, Learned>();
+      const askFor = new Map<string, { item: ClassifyItem; indexes: number[] }>();
+
+      for (const i of missing) {
+        const line = lines[i]!;
+        const learned = learnedFor(model, line);
+        learnedByIndex.set(i, learned);
+        const ruleCategory = rules.category(line);
+        const learnedCategory =
+          learned.categoryId != null && categoryById.has(learned.categoryId) ? learned.categoryId : null;
+        const categoryId = ruleCategory != null && categoryById.has(ruleCategory) ? ruleCategory : learnedCategory;
+        sorted.set(i, {
+          merchantName: rules.rename(line) ?? learned.merchantName,
+          categoryId,
+          categorySource: categoryId == null ? null : categoryId === ruleCategory ? "rule" : "learned",
+          locked: categoryId != null && (categoryId === ruleCategory || learned.byUser),
+          confidence: categoryId == null ? null : categoryId === ruleCategory ? 1 : learned.confidence,
+          countryIso: learned.countryIso,
+          isRecurring: learned.isRecurring ?? false,
+          label: learned.label,
+          note: learned.note,
+        });
+        if (categoryId != null) continue;
+
+        // Unknown to history: one question per distinct descriptor, however many rows share it.
+        const key = `${descriptorKey(line.description)}|${line.amount < 0 ? "-" : "+"}`;
+        const entry = askFor.get(key);
+        if (entry) entry.indexes.push(i);
+        else {
+          askFor.set(key, {
+            indexes: [i],
+            item: {
+              description: line.description,
+              amount: line.amount,
+              currency: line.currency ?? meta.primary_currency,
+              foreignCurrency: line.foreignCurrency,
+              similar: nearestKnownMerchants(model, line.description, 3).map((m) => ({
+                merchantName: m.merchantName,
+                categorySlug: slugOf(m.categoryId),
+              })),
+            },
+          });
+        }
+      }
+
+      if (askFor.size > 0) {
+        const groups = [...askFor.values()];
+        const { results } = await classifyDescriptors(usage, {
+          items: groups.map((g) => g.item),
+          categoryLines,
+          accountType: meta.account_type,
+        });
+        groups.forEach((group, g) => {
+          const answer = results[g];
+          if (!answer) return;
+          const categoryId = answer.categorySlug ? idBySlug.get(answer.categorySlug) ?? null : null;
+          for (const i of group.indexes) {
+            const s = sorted.get(i)!;
+            const learned = learnedByIndex.get(i)!;
+            // A name the user's history already uses for this exact line wins over a fresh one.
+            if (!(s.merchantName && learned.basis === "exact")) s.merchantName = answer.merchantName ?? s.merchantName;
+            s.categoryId = categoryId;
+            s.categorySource = categoryId != null ? "ai" : null;
+            s.confidence = categoryId != null ? answer.confidence : null;
+            s.countryIso = answer.countryIso ?? s.countryIso;
+            if (learned.isRecurring == null) s.isRecurring = answer.isRecurring;
+          }
+        });
+      }
+
+      // Foreign-currency spend goes under Travel when the user has that on. A
+      // category the user chose by hand, or by rule, is never overridden.
+      const travelParents = new Set(
+        allCategories
+          .filter((c) => c.parentId == null && (c.name.toLowerCase() === "travel" || c.slug === "travel"))
+          .map((c) => c.id),
+      );
+      const travelChildren = allCategories
+        .filter((c) => c.parentId != null && travelParents.has(c.parentId))
+        .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
+      if (travelChildren.length > 0 && detectTravel === "Yes") {
+        const other =
+          travelChildren.find((c) => /\bother\b/i.test(c.name) || /\bother\b/.test(c.slug)) ??
+          travelChildren[travelChildren.length - 1]!;
+        const pickTravel = buildTravelMatcher(travelChildren, other.slug);
+        const travelIds = new Set(travelChildren.map((c) => c.id));
+        for (const i of missing) {
+          const line = lines[i]!;
+          const s = sorted.get(i)!;
+          if (s.locked) continue;
+          if (s.categoryId != null && travelIds.has(s.categoryId)) continue;
+          const matches = isTravelOverrideMatch(
+            { foreign_currency: line.foreignCurrency, base_currency: line.currency ?? meta.primary_currency },
+            detectTravel,
+            mainCurrency,
+          );
+          if (!matches) continue;
+          const current = s.categoryId != null ? categoryById.get(s.categoryId) : null;
+          const slug = pickTravel(current ? `${current.slug} ${current.name}` : s.merchantName ?? "");
+          const id = idBySlug.get(slug.toLowerCase());
+          if (id == null) continue;
+          s.categoryId = id;
+          s.categorySource = s.categorySource ?? "ai";
+          s.confidence = s.confidence ?? 0.6;
+        }
+      }
+
+      for (const i of missing) {
+        const s = sorted.get(i)!;
+        const nameKey = s.merchantName?.trim().toLowerCase();
+        const ruleLabel = nameKey ? labelsByMerchant.get(nameKey) : undefined;
+        if (ruleLabel) s.label = ruleLabel;
       }
     }
-  }
 
-  const seenRefKeys = new Set<string>();
-  const rowsToInsert = txnRows.filter((r) => {
-    if (!r.referenceId) return true;
-    const key = refIdentity(r.referenceId, r.baseAmount);
-    if (existingRefKeys.has(key) || seenRefKeys.has(key)) return false;
-    seenRefKeys.add(key);
-    return true;
-  });
-  const softRefDupes = txnRows.length - rowsToInsert.length;
+    // ── Save ────────────────────────────────────────────────────────────────
+    await setStage(statementId, "saving");
+    const warningRuleRows = await resilientQuery(() =>
+      db
+        .select({ merchantName: merchantWarningRules.merchantName })
+        .from(merchantWarningRules)
+        .where(eq(merchantWarningRules.userId, userId)),
+    ).catch(() => [] as { merchantName: string }[]);
+    const warned = new Set(warningRuleRows.map((r) => r.merchantName.trim().toLowerCase()).filter(Boolean));
 
-  const batches: typeof rowsToInsert[] = [];
-  for (let i = 0; i < rowsToInsert.length; i += BATCH_SIZE) {
-    batches.push(rowsToInsert.slice(i, i + BATCH_SIZE));
-  }
+    const saved = await withUserLock(userId, async () => {
+      // Match again now that no other import can write: this is the answer that counts.
+      const final = reconcileLines({ incoming, ...(await loadLedger(userId, accountId, from, to, references)) });
+      const rows = final.verdicts
+        .map((verdict, i) => {
+          if (verdict !== "new") return null;
+          const line = lines[i]!;
+          const s = sorted.get(i);
+          const merchantName = s?.merchantName?.trim().toLowerCase().slice(0, 255) || undefined;
+          const fx =
+            line.foreignAmount && line.foreignAmount > 0 ? Math.abs(line.amount) / line.foreignAmount : null;
+          return {
+            userId,
+            accountId,
+            statementId,
+            postedDate: line.postedDate,
+            rawDescription: line.description,
+            dedupeSignature: final.signatures[i]!,
+            occurrenceIndex: final.occurrenceIndices[i]!,
+            referenceId: line.reference ?? undefined,
+            merchantName,
+            categoryId: s?.categoryId ?? undefined,
+            categorySource: s?.categorySource ?? undefined,
+            categoryConfidence: s?.confidence != null ? s.confidence.toFixed(2) : undefined,
+            baseAmount: line.amount.toString(),
+            baseCurrency: line.currency ?? meta.primary_currency,
+            foreignAmount: line.foreignAmount?.toString() ?? undefined,
+            foreignCurrency: line.foreignAmount ? line.foreignCurrency ?? undefined : undefined,
+            implicitFxRate: fx && Number.isFinite(fx) && fx < 1e6 ? fx.toFixed(6) : undefined,
+            countryIso: s?.countryIso ?? (line.foreignCurrency ? undefined : meta.country_iso ?? undefined),
+            isRecurring: s?.isRecurring ?? false,
+            warningFlag: merchantName ? warned.has(merchantName) : false,
+            label: s?.label ?? undefined,
+            note: s?.note ? ef(s.note) ?? undefined : undefined,
+            aiConfidence: s?.confidence != null ? s.confidence.toFixed(2) : undefined,
+            balanceAfter: line.balance != null ? line.balance.toString() : undefined,
+          };
+        })
+        .filter((r): r is NonNullable<typeof r> => r !== null);
 
-  const results = await Promise.all(
-    batches.map(async (batch) => {
-      if (batch.length === 0) return { imported: 0, duplicates: 0 };
-      const result = await resilientQuery(() =>
-        db.insert(transactions).values(batch)
-          .onConflictDoNothing({
-            target: [transactions.accountId, transactions.dedupeSignature, transactions.occurrenceIndex],
-          })
-          .returning({ id: transactions.id }),
-      );
-      return { imported: result.length, duplicates: batch.length - result.length };
-    }),
-  );
-  for (const r of results) {
-    imported += r.imported;
-    duplicates += r.duplicates;
-  }
-  duplicates += softRefDupes;
+      let added = 0;
+      const counts = { learned: 0, ai: 0, uncategorized: 0 };
+      for (let i = 0; i < rows.length; i += 200) {
+        const batch = rows.slice(i, i + 200);
+        const inserted = await resilientQuery(() =>
+          db
+            .insert(transactions)
+            .values(batch)
+            .onConflictDoNothing({
+              target: [transactions.accountId, transactions.dedupeSignature, transactions.occurrenceIndex],
+            })
+            .returning({ id: transactions.id, source: transactions.categorySource, categoryId: transactions.categoryId }),
+        );
+        added += inserted.length;
+        for (const row of inserted) {
+          if (row.categoryId == null) counts.uncategorized++;
+          else if (row.source === "ai") counts.ai++;
+          else counts.learned++;
+        }
+      }
+      return { added, conflicts: rows.length - added, final, counts };
+    });
 
-  await updateUserMainCurrency(userId);
+    const summary: IngestSummary = {
+      v: 1,
+      method: read.method,
+      found: read.rows.length,
+      added: saved.added,
+      already: saved.final.counts.duplicate + saved.conflicts,
+      deleted: saved.final.counts.deleted,
+      skipped,
+      unreadable: read.unreadable,
+      learned: saved.counts.learned,
+      ai: saved.counts.ai,
+      uncategorized: saved.counts.uncategorized,
+      verified: read.verified,
+      partial: read.partial,
+      updated: stmt.supersedesId != null,
+      aiCalls: usage.calls,
+      costUsd: Number(aiCostUsd(LUNA_MODEL, usage).toFixed(5)),
+    };
 
-  const extractedCount = aiResult.transactions.length;
-  if (extractedCount === 0) {
-    await db.update(statements).set({
-      status: "failed",
-      aiError: ef("No transactions extracted from this statement"),
-      aiProcessedAt: new Date(),
-    }).where(eq(statements.id, statementId));
-    await markUploadLogFailed(userId, stmt.fileName, stmt.fileSize, stmt.fileHash);
-    return;
-  }
+    // The statement's own count is what it holds now, not what this pass added:
+    // a re-scan that finds nothing new must not make it look empty.
+    await resilientRawSql(() => rawSql`
+      UPDATE statements
+      SET status = 'completed', stage = NULL, ai_error = NULL,
+          ai_model = ${usage.calls > 0 ? LUNA_MODEL : null}, ai_processed_at = now(),
+          account_id = ${accountId},
+          transactions_imported = held.n,
+          transactions_duplicate = GREATEST(0, ${summary.found} - held.n),
+          period_start = ${meta.statement_period_start}, period_end = ${meta.statement_period_end},
+          summary = ${JSON.stringify(summary)}::jsonb,
+          file_data = NULL
+      FROM (
+        SELECT count(*)::int AS n FROM transactions
+        WHERE statement_id = ${statementId} AND user_id = ${userId}
+      ) AS held
+      WHERE id = ${statementId}
+    `);
 
-  if (imported === 0 && duplicates === 0) {
-    await db.update(statements).set({
-      status: "failed",
-      aiError: ef("Could not import any transactions from this statement"),
-      aiProcessedAt: new Date(),
-    }).where(eq(statements.id, statementId));
-    await markUploadLogFailed(userId, stmt.fileName, stmt.fileSize, stmt.fileHash);
-    return;
-  }
-
-  await db.update(statements).set({
-    status: "completed", aiModel: GEMINI_MODEL, aiProcessedAt: new Date(),
-    accountId, transactionsImported: imported, transactionsDuplicate: duplicates,
-    periodStart: meta.statement_period_start ?? undefined,
-    periodEnd: meta.statement_period_end ?? undefined,
-    fileData: null,
-  }).where(eq(statements.id, statementId));
-  } catch (persistErr) {
-    const msg = persistErr instanceof Error ? persistErr.message : String(persistErr);
-    const truncated = msg.length > 2000 ? `${msg.slice(0, 2000)}…` : msg;
-    await db
-      .update(statements)
-      .set({ status: "failed", aiError: ef(truncated), aiProcessedAt: new Date() })
-      .where(eq(statements.id, statementId));
-    await markUploadLogFailed(userId, stmt.fileName, stmt.fileSize, stmt.fileHash);
-    logServerError(`process-statement/${statementId}`, persistErr);
+    await Promise.all([
+      saveRuleHits(userId, rules.hits),
+      saved.added > 0 ? updateUserMainCurrency(userId).catch((err) => logServerError("ingest/main-currency", err)) : null,
+    ]);
+  } catch (err) {
+    if (err instanceof PermanentIngestError) {
+      await settleFailed(err.message);
+    } else {
+      // Anything else may pass on its own (model or network down, a database
+      // hiccup), so the statement goes back in line until its tries run out.
+      // Only the known, worded failures are shown; the rest is for the log.
+      const worded = err instanceof TransientIngestError || err instanceof LockTimeoutError;
+      if (!worded) logServerError(`process-statement/${statementId}`, err);
+      await requeue(statementId, claimed.attempts, worded ? err.message : "Something went wrong while importing this file. Try again.");
+      if (claimed.attempts >= MAX_ATTEMPTS) {
+        await markUploadLogFailed(userId, stmt.fileName, stmt.fileSize, stmt.fileHash);
+      }
+    }
+  } finally {
+    if (usage.calls > 0) {
+      logAiCost({
+        userId,
+        model: LUNA_MODEL,
+        query: "ingest",
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        cachedInputTokens: usage.cachedInputTokens,
+        cacheWriteTokens: usage.cacheWriteTokens,
+      }).catch(() => {});
+    }
   }
 }

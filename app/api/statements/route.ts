@@ -1,10 +1,11 @@
 import { NextResponse } from "next/server";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { requireAppAuth } from "@/lib/auth-resilient";
 import { db, resilientQuery } from "@/lib/db";
 import { accounts, statements, transactions } from "@/lib/db/schema";
 import { excludeIgnoredSql } from "@/lib/db/excluded-transactions";
 import { df } from "@/lib/crypto/encryption";
+import { ensureIngestSchema } from "@/lib/ingest/ensure-schema";
 
 export const dynamic = "force-dynamic";
 
@@ -16,10 +17,14 @@ export async function GET() {
     if (!gate.ok) return gate.response;
     const { userId } = gate;
 
+    await ensureIngestSchema();
     const rows = await resilientQuery(() =>
       db
         .select({
           id: statements.id,
+          status: statements.status,
+          summary: statements.summary,
+          aiError: statements.aiError,
           fileName: statements.fileName,
           fileMimeType: statements.fileMimeType,
           fileSize: statements.fileSize,
@@ -28,6 +33,7 @@ export async function GET() {
           accountName: accounts.accountName,
           institutionName: accounts.institutionName,
           accountType: accounts.accountType,
+          maskedNumber: accounts.maskedNumber,
           periodStart: statements.periodStart,
           periodEnd: statements.periodEnd,
           transactionStart: sql<string | null>`min(${transactions.postedDate})`,
@@ -47,13 +53,14 @@ export async function GET() {
             excludeIgnoredSql(),
           ),
         )
-        .where(and(eq(statements.userId, userId), eq(statements.status, "completed")))
+        .where(and(eq(statements.userId, userId), inArray(statements.status, ["completed", "failed"])))
         .groupBy(
           statements.id,
           accounts.id,
           accounts.accountName,
           accounts.institutionName,
           accounts.accountType,
+          accounts.maskedNumber,
         )
         .orderBy(
           desc(sql`COALESCE(MAX(${transactions.postedDate}), ${statements.periodEnd})`),
@@ -66,6 +73,9 @@ export async function GET() {
     return NextResponse.json({
       statements: rows.map((row) => ({
         id: row.id,
+        status: row.status,
+        summary: row.summary ?? null,
+        error: row.status === "failed" ? df(row.aiError) : null,
         name: row.fileName,
         mimeType: row.fileMimeType,
         sizeBytes: row.fileSize ?? null,
@@ -76,6 +86,7 @@ export async function GET() {
               name: df(row.accountName),
               institutionName: df(row.institutionName),
               type: row.accountType,
+              lastFour: (row.maskedNumber ?? "").replace(/\D/g, "").slice(-4) || null,
             }
           : null,
         transactionStart: row.transactionStart ?? row.periodStart,

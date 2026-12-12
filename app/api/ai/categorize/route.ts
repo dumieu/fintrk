@@ -4,9 +4,10 @@ import { db, resilientQuery } from "@/lib/db";
 import { transactions, userCategories } from "@/lib/db/schema";
 import { excludeIgnoredSql } from "@/lib/db/excluded-transactions";
 import { eq, and, inArray } from "drizzle-orm";
-import { ai, GEMINI_MODEL } from "@/lib/gemini";
+import { completeLunaJson, LUNA_MODEL } from "@/lib/openai-complete";
 import { logAiCost } from "@/lib/ai-cost";
 import { logServerError } from "@/lib/safe-error";
+import { ensureIngestSchema } from "@/lib/ingest/ensure-schema";
 import { z } from "zod";
 
 export const dynamic = "force-dynamic";
@@ -60,26 +61,34 @@ ${categoryList}
 Transactions:
 ${txnList}
 
-Return a JSON array of objects: [{"id": "uuid", "category": "Category Name", "confidence": 0.0-1.0}]`;
+Return a JSON object: {"items":[{"id": "uuid", "category": "Category Name", "confidence": 0.0-1.0}]}`;
 
-    const result = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
-      config: { responseMimeType: "application/json", temperature: 0.1 },
+    const result = await completeLunaJson({
+      user: prompt,
+      temperature: 0.1,
+      maxOutputTokens: 4096,
     });
 
-    const aiText = result.text ?? "[]";
+    const aiText = result.text ?? "{}";
     await logAiCost({
       userId,
-      model: GEMINI_MODEL,
+      model: LUNA_MODEL,
       query: "categorize",
-      inputTokens: result.usageMetadata?.promptTokenCount ?? 0,
-      outputTokens: result.usageMetadata?.candidatesTokenCount ?? 0,
+      inputTokens: result.usage.inputTokens,
+      outputTokens: result.usage.outputTokens,
+      cachedInputTokens: result.usage.cachedInputTokens,
+      cacheWriteTokens: result.usage.cacheWriteTokens,
     });
 
     let assignments: { id: string; category: string; confidence: number }[];
-    try { assignments = JSON.parse(aiText); } catch { assignments = []; }
+    try {
+      const parsed = JSON.parse(aiText) as
+        | { id: string; category: string; confidence: number }[]
+        | { items?: { id: string; category: string; confidence: number }[] };
+      assignments = Array.isArray(parsed) ? parsed : (parsed.items ?? []);
+    } catch { assignments = []; }
 
+    await ensureIngestSchema();
     const categoryMap = new Map(allCategories.map((c) => [c.name.toLowerCase(), c.id]));
     const allowedIds = new Set(txns.map((t) => t.id));
     let updated = 0;
@@ -97,6 +106,7 @@ Return a JSON array of objects: [{"id": "uuid", "category": "Category Name", "co
       const rows = await resilientQuery(() =>
         db.update(transactions).set({
           categoryId: catId,
+          categorySource: "ai",
           categoryConfidence: confidence.toString(),
           updatedAt: new Date(),
         }).where(and(eq(transactions.id, assignment.id), eq(transactions.userId, userId)))

@@ -4,7 +4,7 @@ import { db, resilientQuery } from "@/lib/db";
 import { transactions, aiInsights, recurringPatterns, userCategories } from "@/lib/db/schema";
 import { excludeCardPaymentsSql, excludeIgnoredSql, excludeRecurringCardPaymentsSql, excludeRecurringIgnoredSql } from "@/lib/db/excluded-transactions";
 import { eq, and, gte, sql, desc } from "drizzle-orm";
-import { ai, GEMINI_MODEL } from "@/lib/gemini";
+import { completeLunaJson, LUNA_MODEL } from "@/lib/openai-complete";
 import { logAiCost } from "@/lib/ai-cost";
 import { logServerError } from "@/lib/safe-error";
 import { ef, efJson } from "@/lib/crypto/encryption";
@@ -79,17 +79,22 @@ Return a JSON object with:
   "prediction": {"next_month_spend": number, "trend": "increasing|stable|decreasing", "key_driver": "string"}
 }`;
 
-    const result = await ai.models.generateContent({
-      model: GEMINI_MODEL,
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
-      config: { responseMimeType: "application/json", temperature: 0.3 },
+    const result = await completeLunaJson({
+      user: prompt,
+      temperature: 0.3,
+      maxOutputTokens: 4096,
     });
 
     const aiText = result.text ?? "{}";
-    const inputTokens = result.usageMetadata?.promptTokenCount ?? 0;
-    const outputTokens = result.usageMetadata?.candidatesTokenCount ?? 0;
-
-    await logAiCost({ userId, model: GEMINI_MODEL, query: "insights", inputTokens, outputTokens });
+    await logAiCost({
+      userId,
+      model: LUNA_MODEL,
+      query: "insights",
+      inputTokens: result.usage.inputTokens,
+      outputTokens: result.usage.outputTokens,
+      cachedInputTokens: result.usage.cachedInputTokens,
+      cacheWriteTokens: result.usage.cacheWriteTokens,
+    });
 
     let parsed;
     try { parsed = JSON.parse(aiText); } catch { parsed = { summary: "Unable to generate insights at this time." }; }

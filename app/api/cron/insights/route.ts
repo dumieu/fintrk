@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { db, resilientQuery } from "@/lib/db";
 import { accounts, transactions, recurringPatterns, aiInsights, userCategories } from "@/lib/db/schema";
 import { excludeCardPaymentsSql, excludeIgnoredSql, excludeRecurringCardPaymentsSql, excludeRecurringIgnoredSql } from "@/lib/db/excluded-transactions";
-import { ai, GEMINI_MODEL } from "@/lib/gemini";
+import { completeLunaJson, LUNA_MODEL } from "@/lib/openai-complete";
 import { logAiCost } from "@/lib/ai-cost";
 import { authorizeCron } from "@/lib/cron-auth";
 import { logServerError } from "@/lib/safe-error";
@@ -85,18 +85,20 @@ ${recurringSummary || "None detected"}
 
 Return JSON: {"summary":"string","tip":"string","anomaly":{"title":"string","description":"string"}|null}`;
 
-        const result = await ai.models.generateContent({
-          model: GEMINI_MODEL,
-          contents: [{ role: "user", parts: [{ text: prompt }] }],
-          config: { responseMimeType: "application/json", temperature: 0.3 },
+        const result = await completeLunaJson({
+          user: prompt,
+          temperature: 0.3,
+          maxOutputTokens: 2048,
         });
 
         await logAiCost({
           userId,
-          model: GEMINI_MODEL,
+          model: LUNA_MODEL,
           query: "cron_insights",
-          inputTokens: result.usageMetadata?.promptTokenCount ?? 0,
-          outputTokens: result.usageMetadata?.candidatesTokenCount ?? 0,
+          inputTokens: result.usage.inputTokens,
+          outputTokens: result.usage.outputTokens,
+          cachedInputTokens: result.usage.cachedInputTokens,
+          cacheWriteTokens: result.usage.cacheWriteTokens,
         });
 
         let parsed;

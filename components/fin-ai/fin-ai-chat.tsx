@@ -13,12 +13,14 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 
+import { FinAiDictate } from "@/components/fin-ai/fin-ai-dictate";
 import { FinMarkdown } from "@/components/fin-ai/fin-markdown";
 import {
   FIN_AI_BUDGET_WARN_FRACTION,
   FIN_AI_MAX_ASSISTANT_CHARS,
   FIN_AI_MAX_USER_CHARS,
 } from "@/lib/fin-ai/constants";
+import { appendSpoken } from "@/lib/fin-ai/speech-cost";
 import { useAppBasePath, appHref } from "@/lib/app-base-path";
 import { cn } from "@/lib/utils";
 
@@ -99,8 +101,15 @@ export function FinAiChat() {
   const [streaming, setStreaming] = useState(false);
   const [pct, setPct] = useState(0);
   const [exhausted, setExhausted] = useState(false);
+  const [speechPhase, setSpeechPhase] = useState<"idle" | "live" | "hearing">("idle");
+  const [speechNote, setSpeechNote] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
+  const speakingRef = useRef(false);
+  const draftLive = useRef(draft);
+  draftLive.current = draft;
+  const exhaustedLive = useRef(exhausted);
+  exhaustedLive.current = exhausted;
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const stickToBottom = useRef(true);
@@ -145,7 +154,10 @@ export function FinAiChat() {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") {
+        if (speakingRef.current) return;
+        setOpen(false);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -181,6 +193,7 @@ export function FinAiChat() {
 
   const send = useCallback(
     async (raw: string) => {
+      if (speakingRef.current) return;
       const text = raw.trim().slice(0, MAX_INPUT_CHARS);
       if (!text || streaming || exhausted) return;
 
@@ -383,7 +396,7 @@ export function FinAiChat() {
                     key={s}
                     type="button"
                     onClick={() => void send(s)}
-                    disabled={exhausted}
+                    disabled={exhausted || speechPhase !== "idle"}
                     className="w-full rounded-lg border border-border bg-background px-2.5 py-2 text-left text-[12px] text-foreground transition hover:border-emerald-500/50 hover:bg-emerald-500/5 disabled:opacity-40"
                   >
                     {s}
@@ -435,9 +448,35 @@ export function FinAiChat() {
             <p className="mb-2 rounded-lg bg-[#ECAA0B]/10 px-2.5 py-2 text-[11.5px] leading-snug text-[#ECAA0B]">
               You&rsquo;re past 80% of today&rsquo;s allowance.
             </p>
+          ) : speechNote ? (
+            <p className="mb-2 text-[11.5px] leading-snug text-muted-foreground">{speechNote}</p>
           ) : null}
 
           <div className="flex items-end gap-2 rounded-xl border border-border bg-background px-2.5 py-2 focus-within:border-emerald-500/60">
+            <FinAiDictate
+              disabled={exhausted || streaming}
+              onPhase={(phase) => {
+                speakingRef.current = phase !== "idle";
+                setSpeechPhase(phase);
+              }}
+              onSpoken={(text) => {
+                const next = appendSpoken(draftLive.current, text, MAX_INPUT_CHARS);
+                setSpeechNote(null);
+                if (exhaustedLive.current) {
+                  setDraft(next);
+                  inputRef.current?.focus();
+                  return;
+                }
+                void send(next);
+              }}
+              onNotice={setSpeechNote}
+              onUsage={(next) => {
+                const spent = next >= 100;
+                exhaustedLive.current = spent;
+                setPct(next);
+                setExhausted(spent);
+              }}
+            />
             <textarea
               ref={inputRef}
               value={draft}
@@ -445,12 +484,21 @@ export function FinAiChat() {
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
+                  if (speakingRef.current) return;
                   void send(draft);
                 }
               }}
               rows={1}
               disabled={exhausted}
-              placeholder={exhausted ? "Back tomorrow" : "Ask about your money…"}
+              placeholder={
+                speechPhase === "live"
+                  ? "Listening"
+                  : speechPhase === "hearing"
+                    ? "Hearing"
+                    : exhausted
+                      ? "Back tomorrow"
+                      : "Ask about your money…"
+              }
               className="max-h-32 min-h-[20px] flex-1 resize-none bg-transparent text-[12.5px] leading-relaxed text-foreground outline-none placeholder:text-muted-foreground disabled:opacity-50"
             />
             {streaming ? (
@@ -467,7 +515,7 @@ export function FinAiChat() {
               <button
                 type="button"
                 onClick={() => void send(draft)}
-                disabled={!draft.trim() || exhausted}
+                disabled={!draft.trim() || exhausted || speechPhase !== "idle"}
                 className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-emerald-600 text-white transition hover:bg-emerald-700 disabled:opacity-30"
                 aria-label="Send"
               >

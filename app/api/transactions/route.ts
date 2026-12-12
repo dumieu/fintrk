@@ -20,6 +20,8 @@ import {
   type DoubleChargeSuspectMeta,
 } from "@/lib/double-charge-suspects";
 import { ensureDoubleChargeWatchlistTable } from "@/lib/ensure-double-charge-watchlist";
+import { ensureIngestSchema } from "@/lib/ingest/ensure-schema";
+import { recordDeletions, recordUserAction, type ActedRow } from "@/lib/ingest/automations";
 
 export const dynamic = "force-dynamic";
 
@@ -38,6 +40,29 @@ async function ownedCategoryId(
       .limit(1),
   );
   return Boolean(row);
+}
+
+/** The fields the pattern engine needs about a row the user is acting on. */
+async function actedRow(
+  userId: string,
+  transactionId: string,
+): Promise<(ActedRow & { categoryId: number | null; label: string | null }) | null> {
+  const [row] = await resilientQuery(() =>
+    db
+      .select({
+        id: transactions.id,
+        accountId: transactions.accountId,
+        rawDescription: transactions.rawDescription,
+        merchantName: transactions.merchantName,
+        baseAmount: transactions.baseAmount,
+        categoryId: transactions.categoryId,
+        label: transactions.label,
+      })
+      .from(transactions)
+      .where(and(eq(transactions.id, transactionId), eq(transactions.userId, userId)))
+      .limit(1),
+  );
+  return row ?? null;
 }
 
 export async function GET(request: NextRequest) {
@@ -390,12 +415,24 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: "Invalid input" }, { status: 400, headers: NO_STORE });
     }
 
+    // Category writes carry who chose it; that column comes with the import engine.
+    if (parsed.data.categoryId !== undefined) await ensureIngestSchema();
+    // The row as it was, so a hand edit can be learned from after it is saved.
+    const before =
+      parsed.data.categoryId !== undefined ||
+      parsed.data.label !== undefined ||
+      parsed.data.merchantName !== undefined
+        ? await actedRow(userId, parsed.data.transactionId)
+        : null;
+
     const setPayload: {
       updatedAt: Date;
       note?: string | null;
       label?: string | null;
       merchantName?: string | null;
       warningFlag?: boolean;
+      categoryId?: number;
+      categorySource?: string;
     } = { updatedAt: new Date() };
     let bulkNoteCount = 0;
     let bulkLabelCount = 0;
@@ -496,7 +533,8 @@ export async function PATCH(request: NextRequest) {
       if (!ok) {
         return NextResponse.json({ error: "Category not found" }, { status: 404, headers: NO_STORE });
       }
-      (setPayload as Record<string, unknown>).categoryId = parsed.data.categoryId;
+      setPayload.categoryId = parsed.data.categoryId;
+      setPayload.categorySource = "user";
       const scope = parsed.data.categoryApplyScope ?? "this";
 
       if (scope === "merchant" && parsed.data.categoryMerchantName) {
@@ -504,7 +542,7 @@ export async function PATCH(request: NextRequest) {
         if (mName) {
           const bulkResult = await resilientQuery(() =>
             db.update(transactions)
-              .set({ categoryId: parsed.data.categoryId!, updatedAt: new Date() })
+              .set({ categoryId: parsed.data.categoryId!, categorySource: "user", updatedAt: new Date() })
               .where(and(
                 eq(transactions.userId, userId),
                 eqTransactionMerchantKey(mName),
@@ -518,7 +556,7 @@ export async function PATCH(request: NextRequest) {
         if (lbl) {
           const bulkResult = await resilientQuery(() =>
             db.update(transactions)
-              .set({ categoryId: parsed.data.categoryId!, updatedAt: new Date() })
+              .set({ categoryId: parsed.data.categoryId!, categorySource: "user", updatedAt: new Date() })
               .where(and(
                 eq(transactions.userId, userId),
                 eq(transactions.label, lbl),
@@ -605,6 +643,26 @@ export async function PATCH(request: NextRequest) {
       return NextResponse.json({ error: "Transaction not found" }, { status: 404, headers: NO_STORE });
     }
 
+    // One-off edits are evidence of a habit. Edits the user already applied to
+    // every match need no follow-up question.
+    if (before) {
+      const d = parsed.data;
+      if (d.categoryId !== undefined && (d.categoryApplyScope ?? "this") === "this" && before.categoryId !== d.categoryId) {
+        await recordUserAction(userId, "category", [before], String(d.categoryId));
+      }
+      if (d.label !== undefined && d.labelApplyScope !== "merchant" && setPayload.label && before.label !== setPayload.label) {
+        await recordUserAction(userId, "label", [before], setPayload.label);
+      }
+      if (
+        d.merchantName !== undefined &&
+        !d.applyToAllMerchants &&
+        setPayload.merchantName &&
+        (before.merchantName ?? "").trim().toLowerCase() !== setPayload.merchantName
+      ) {
+        await recordUserAction(userId, "rename", [before], setPayload.merchantName);
+      }
+    }
+
     return NextResponse.json(
       {
         success: true,
@@ -639,16 +697,38 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ error: "Category not found" }, { status: 404, headers: NO_STORE });
     }
 
+    await ensureIngestSchema();
+    const ids = [...new Set(parsed.data.transactionIds)];
+    const changed: ActedRow[] = [];
     let updated = 0;
-    for (const txnId of parsed.data.transactionIds) {
-      const result = await resilientQuery(() =>
-        db.update(transactions)
-          .set({ categoryId: parsed.data.categoryId, updatedAt: new Date() })
-          .where(and(eq(transactions.id, txnId), eq(transactions.userId, userId)))
-          .returning({ id: transactions.id }),
+    for (let i = 0; i < ids.length; i += 500) {
+      const batch = ids.slice(i, i + 500);
+      const owned = and(eq(transactions.userId, userId), inArray(transactions.id, batch));
+      const rows = await resilientQuery(() =>
+        db
+          .select({
+            id: transactions.id,
+            accountId: transactions.accountId,
+            rawDescription: transactions.rawDescription,
+            merchantName: transactions.merchantName,
+            baseAmount: transactions.baseAmount,
+            categoryId: transactions.categoryId,
+          })
+          .from(transactions)
+          .where(owned),
       );
-      if (result.length > 0) updated++;
+      if (rows.length === 0) continue;
+      await resilientQuery(() =>
+        db
+          .update(transactions)
+          .set({ categoryId: parsed.data.categoryId, categorySource: "user", updatedAt: new Date() })
+          .where(owned),
+      );
+      updated += rows.length;
+      // Rows already in this category are not new evidence of a habit.
+      changed.push(...rows.filter((r) => r.categoryId !== parsed.data.categoryId));
     }
+    await recordUserAction(userId, "category", changed, String(parsed.data.categoryId));
 
     return NextResponse.json({ updated }, { headers: NO_STORE });
   } catch (err) {
@@ -686,8 +766,22 @@ export async function DELETE(request: NextRequest) {
     const removed = await resilientQuery(() =>
       db.delete(transactions)
         .where(and(eq(transactions.userId, userId), inArray(transactions.id, parsed.data.transactionIds)))
-        .returning({ id: transactions.id }),
+        .returning({
+          id: transactions.id,
+          accountId: transactions.accountId,
+          statementId: transactions.statementId,
+          postedDate: transactions.postedDate,
+          rawDescription: transactions.rawDescription,
+          merchantName: transactions.merchantName,
+          baseAmount: transactions.baseAmount,
+          dedupeSignature: transactions.dedupeSignature,
+          occurrenceIndex: transactions.occurrenceIndex,
+          referenceId: transactions.referenceId,
+        }),
     );
+
+    // Deleted rows must stay deleted when the same statement is uploaded again.
+    await recordDeletions(userId, removed);
 
     return NextResponse.json({ deleted: removed.length }, { headers: NO_STORE });
   } catch (err) {

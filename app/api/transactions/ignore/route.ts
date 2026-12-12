@@ -7,6 +7,7 @@ import { transactionIgnores, transactions } from "@/lib/db/schema";
 import { ignoreNameKey } from "@/lib/db/excluded-transactions";
 import { ensureTransactionIgnoresTable } from "@/lib/ensure-transaction-ignores";
 import { logServerError } from "@/lib/safe-error";
+import { recordUserAction } from "@/lib/ingest/automations";
 
 export const dynamic = "force-dynamic";
 
@@ -102,6 +103,8 @@ export async function POST(request: NextRequest) {
       db
         .select({
           id: transactions.id,
+          accountId: transactions.accountId,
+          baseAmount: transactions.baseAmount,
           merchantName: transactions.merchantName,
           rawDescription: transactions.rawDescription,
         })
@@ -138,6 +141,8 @@ export async function POST(request: NextRequest) {
             target: [transactionIgnores.userId, transactionIgnores.transactionId],
           }),
       );
+      // Hiding the same name one row at a time is a habit worth offering to finish.
+      await recordUserAction(userId, "ignore", [txn]);
     }
 
     return NextResponse.json({ success: true, scope, displayName }, { headers: NO_STORE });

@@ -140,6 +140,14 @@ export const statements = pgTable(
     transactionsDuplicate: integer("transactions_duplicate").default(0),
     periodStart: date("period_start"),
     periodEnd: date("period_end"),
+    /** Times this statement has been picked up by a worker (retry budget). */
+    attempts: integer("attempts").default(0).notNull(),
+    /** What the worker is doing now: reading | matching | sorting | saving. */
+    stage: varchar("stage", { length: 24 }),
+    /** Outcome shown to the user (see IngestSummary). */
+    summary: jsonb("summary"),
+    /** Earlier upload of the same file name that this one updates. */
+    supersedesId: integer("supersedes_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   },
   (t) => [
@@ -226,6 +234,8 @@ export const transactions = pgTable(
     merchantName: varchar("merchant_name", { length: 255 }),
     categoryId: integer("category_id").references(() => userCategories.id),
     categoryConfidence: numeric("category_confidence", { precision: 3, scale: 2 }),
+    /** Who chose the category: user | rule | learned | ai. Null on rows from before this was tracked. */
+    categorySource: varchar("category_source", { length: 12 }),
     baseAmount: numeric("base_amount", { precision: 15, scale: 4 }).notNull(),
     baseCurrency: varchar("base_currency", { length: 3 }).notNull(),
     foreignAmount: numeric("foreign_amount", { precision: 15, scale: 4 }),
@@ -328,6 +338,126 @@ export const doubleChargeWatchlistExclusions = pgTable(
     uniqueIndex("double_charge_watchlist_excl_user_key_idx").on(t.userId, t.merchantKey),
     index("double_charge_watchlist_excl_user_idx").on(t.userId),
   ],
+);
+
+// ─── Import engine (see lib/ingest) ──────────────────────────────────────────
+// Created lazily by ensureIngestSchema(); declared here for schema parity.
+
+/** Pieces of an upload too large for one request. */
+export const ingestChunks = pgTable(
+  "ingest_chunks",
+  {
+    userId: varchar("user_id", { length: 255 }).notNull(),
+    uploadId: varchar("upload_id", { length: 64 }).notNull(),
+    idx: integer("idx").notNull(),
+    data: text("data").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.uploadId, t.idx] })],
+);
+
+/** Short lease so one import writes to a user's ledger at a time. */
+export const ingestLocks = pgTable("ingest_locks", {
+  lockKey: varchar("lock_key", { length: 300 }).primaryKey(),
+  holder: varchar("holder", { length: 64 }).notNull(),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+});
+
+/** Column layout of an export the user has imported before. */
+export const ingestFormatMemory = pgTable(
+  "ingest_format_memory",
+  {
+    id: serial("id").primaryKey(),
+    userId: varchar("user_id", { length: 255 }).notNull(),
+    headerSig: varchar("header_sig", { length: 64 }).notNull(),
+    mapping: jsonb("mapping").notNull(),
+    meta: jsonb("meta").notNull(),
+    uses: integer("uses").default(1).notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [uniqueIndex("ingest_format_memory_user_sig_idx").on(t.userId, t.headerSig)],
+);
+
+/** A transaction the user deleted. A later upload must not bring it back. */
+export const txnTombstones = pgTable(
+  "txn_tombstones",
+  {
+    id: serial("id").primaryKey(),
+    userId: varchar("user_id", { length: 255 }).notNull(),
+    accountId: uuid("account_id").notNull(),
+    statementId: integer("statement_id"),
+    dedupeSignature: text("dedupe_signature").notNull(),
+    occurrenceIndex: integer("occurrence_index").default(0).notNull(),
+    postedDate: date("posted_date").notNull(),
+    baseAmount: numeric("base_amount", { precision: 15, scale: 4 }).notNull(),
+    rawDescription: text("raw_description").notNull(),
+    referenceId: varchar("reference_id", { length: 128 }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    uniqueIndex("txn_tombstones_identity_idx").on(t.accountId, t.dedupeSignature, t.occurrenceIndex),
+    index("txn_tombstones_account_date_idx").on(t.userId, t.accountId, t.postedDate),
+  ],
+);
+
+/** One thing the user did by hand: evidence for an automation offer. */
+export const txnLearningEvents = pgTable(
+  "txn_learning_events",
+  {
+    id: serial("id").primaryKey(),
+    userId: varchar("user_id", { length: 255 }).notNull(),
+    /** skip | category | label | rename | ignore */
+    kind: varchar("kind", { length: 12 }).notNull(),
+    patternKey: varchar("pattern_key", { length: 255 }).notNull(),
+    displayName: varchar("display_name", { length: 255 }).notNull(),
+    transactionId: uuid("transaction_id"),
+    accountId: uuid("account_id"),
+    direction: varchar("direction", { length: 3 }).notNull(),
+    value: varchar("value", { length: 255 }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [index("txn_learning_events_user_key_idx").on(t.userId, t.kind, t.patternKey)],
+);
+
+/** An automation the user agreed to. The (user, kind, key, account) identity is unique. */
+export const txnRules = pgTable("txn_rules", {
+  id: serial("id").primaryKey(),
+  userId: varchar("user_id", { length: 255 }).notNull(),
+  kind: varchar("kind", { length: 12 }).notNull(),
+  patternKey: varchar("pattern_key", { length: 255 }).notNull(),
+  displayName: varchar("display_name", { length: 255 }).notNull(),
+  accountId: uuid("account_id"),
+  direction: varchar("direction", { length: 3 }),
+  value: varchar("value", { length: 255 }),
+  /** active | paused */
+  status: varchar("status", { length: 8 }).default("active").notNull(),
+  hits: integer("hits").default(0).notNull(),
+  lastHitAt: timestamp("last_hit_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
+/** An automation offer and the user's answer to it. */
+export const txnRulePrompts = pgTable(
+  "txn_rule_prompts",
+  {
+    id: serial("id").primaryKey(),
+    userId: varchar("user_id", { length: 255 }).notNull(),
+    fingerprint: varchar("fingerprint", { length: 400 }).notNull(),
+    kind: varchar("kind", { length: 12 }).notNull(),
+    patternKey: varchar("pattern_key", { length: 255 }).notNull(),
+    displayName: varchar("display_name", { length: 255 }).notNull(),
+    accountId: uuid("account_id"),
+    direction: varchar("direction", { length: 3 }),
+    value: varchar("value", { length: 255 }),
+    evidence: integer("evidence").default(0).notNull(),
+    affected: integer("affected").default(0).notNull(),
+    /** pending | accepted | dismissed | snoozed */
+    status: varchar("status", { length: 10 }).default("pending").notNull(),
+    snoozeEvidence: integer("snooze_evidence").default(0).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [uniqueIndex("txn_rule_prompts_user_fp_idx").on(t.userId, t.fingerprint)],
 );
 
 // ─── Category Rules (AI-learned + user-defined merchant → category mapping) ──

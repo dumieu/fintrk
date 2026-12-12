@@ -818,7 +818,7 @@ async function seedStatements(accountIds: Map<string, string>) {
       const sizeKb = randInt(180, 980);
       await sql`
         INSERT INTO statements (user_id, account_id, file_name, file_size, file_mime_type, file_hash, status, ai_model, ai_processed_at, transactions_imported, transactions_duplicate, period_start, period_end)
-        VALUES (${DEMO_USER_ID}, ${accountIds.get(k)}, ${fileName}, ${sizeKb * 1024}, 'application/pdf', ${`hash_demo_${k}_${ymd(periodStart)}`}, 'completed', 'gemini-2.0-flash', ${addDays(periodEnd, 2).toISOString()}, ${randInt(40, 220)}, ${randInt(0, 6)}, ${ymd(periodStart)}, ${ymd(periodEnd)})
+        VALUES (${DEMO_USER_ID}, ${accountIds.get(k)}, ${fileName}, ${sizeKb * 1024}, 'application/pdf', ${`hash_demo_${k}_${ymd(periodStart)}`}, 'completed', 'gpt-6-luna', ${addDays(periodEnd, 2).toISOString()}, ${randInt(40, 220)}, ${randInt(0, 6)}, ${ymd(periodStart)}, ${ymd(periodEnd)})
       `;
     }
   }
@@ -829,7 +829,7 @@ async function seedAiCosts() {
     const d = addDays(END, -randInt(1, YEARS * 365));
     await sql`
       INSERT INTO ai_costs (user_id, ai_model_id, ai_query, input_tokens, input_cost, output_tokens, output_cost, total_cost, created_at)
-      VALUES (${DEMO_USER_ID}, 'gemini-2.0-flash', 'statement_categorize', ${randInt(2400, 9800)}, ${randFloat(0.0008, 0.004).toFixed(6)}, ${randInt(800, 2200)}, ${randFloat(0.001, 0.006).toFixed(6)}, ${randFloat(0.002, 0.012).toFixed(6)}, ${d.toISOString()})
+      VALUES (${DEMO_USER_ID}, 'gpt-6-luna', 'statement_categorize', ${randInt(2400, 9800)}, ${randFloat(0.0008, 0.004).toFixed(6)}, ${randInt(800, 2200)}, ${randFloat(0.001, 0.006).toFixed(6)}, ${randFloat(0.002, 0.012).toFixed(6)}, ${d.toISOString()})
     `;
   }
 }

@@ -1,7 +1,7 @@
 import { aiResponseSchema, type AiResponse } from "@/lib/validations/ingest";
 
 /**
- * Gemini statement extraction is not a clean record. Long PDFs get cut off
+ * Statement extraction is not a clean record. Long PDFs get cut off
  * mid-JSON, and header / total / rewards lines come back with null
  * posted_date or base_amount. The database row is strict; this module makes
  * the model payload strict before Zod sees it, and drops only the lines that

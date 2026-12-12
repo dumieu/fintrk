@@ -104,3 +104,41 @@ export async function recordTurnUsage(
   );
   return getDayUsage(userId);
 }
+
+/**
+ * Dictation spend on the same daily row. Not a chat turn, so requestCount
+ * stays put. Priced by the caller (speech rates, not turnCostMicroUsd).
+ */
+export async function recordSpeechSpend(
+  userId: string,
+  spend: { inputTokens: number; outputTokens: number; costMicroUsd: number },
+): Promise<FinAiUsageSnapshot> {
+  await ensureFinAiTables();
+  const day = currentDayKey();
+  const inputTokens = Math.max(0, Math.round(spend.inputTokens));
+  const outputTokens = Math.max(0, Math.round(spend.outputTokens));
+  const cost = Math.max(0, Math.round(spend.costMicroUsd));
+  await resilientQuery(() =>
+    db
+      .insert(finAiChatUsage)
+      .values({
+        userId,
+        day,
+        inputTokens,
+        cachedInputTokens: 0,
+        outputTokens,
+        requestCount: 0,
+        costMicroUsd: cost,
+      })
+      .onConflictDoUpdate({
+        target: [finAiChatUsage.userId, finAiChatUsage.day],
+        set: {
+          inputTokens: sql`${finAiChatUsage.inputTokens} + ${inputTokens}`,
+          outputTokens: sql`${finAiChatUsage.outputTokens} + ${outputTokens}`,
+          costMicroUsd: sql`${finAiChatUsage.costMicroUsd} + ${cost}`,
+          updatedAt: new Date(),
+        },
+      }),
+  );
+  return getDayUsage(userId);
+}

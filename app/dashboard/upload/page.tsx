@@ -2,6 +2,7 @@
 
 import { StatementUpload } from "@/components/statement-upload";
 import { UploadedStatementsList } from "@/components/uploaded-statements-list";
+import { AutomationsPanel } from "@/components/automations-panel";
 import { motion } from "framer-motion";
 
 export default function UploadPage() {
@@ -11,6 +12,7 @@ export default function UploadPage() {
         <StatementUpload />
         <div className="mx-auto max-w-3xl">
           <UploadedStatementsList />
+          <AutomationsPanel />
         </div>
 
         <motion.div
@@ -21,23 +23,23 @@ export default function UploadPage() {
         >
           {[
             {
-              title: "Multi-Format Support",
-              desc: "CSV, XLS, XLSX, and PDF statements from any bank worldwide",
+              title: "Drop anything",
+              desc: "PDF, CSV, XLS and XLSX from any bank, as many files at once as you like",
               color: "#0BC18D",
             },
             {
-              title: "AI-Powered Extraction",
-              desc: "Gemini 2.0 identifies merchants, currencies, and spending patterns",
+              title: "Only what is new",
+              desc: "Drop a statement again anytime. Missing transactions are added, nothing is doubled",
               color: "#2CA2FF",
             },
             {
-              title: "FX Spread Detection",
-              desc: "Uncover hidden foreign exchange fees your bank doesn't show you",
+              title: "Learns your choices",
+              desc: "New transactions are named, filed and labeled the way you did it last time",
               color: "#AD74FF",
             },
             {
-              title: "Encrypted & Kept",
-              desc: "Originals are compressed and AES-256 encrypted at rest, viewable and downloadable anytime",
+              title: "Encrypted and kept",
+              desc: "Originals are compressed and AES-256 encrypted at rest, viewable anytime",
               color: "#ECAA0B",
             },
           ].map((feature) => (
