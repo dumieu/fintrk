@@ -7,6 +7,8 @@ import { accounts, statements, transactions, userCategories } from "@/lib/db/sch
 import {
   excludeCardPaymentsSql,
   excludeIgnoredSql,
+  netInflowSumSql,
+  netOutflowSumSql,
   spendingIntelligenceInflowSql,
   spendingIntelligenceOutflowSql,
 } from "@/lib/db/excluded-transactions";
@@ -14,13 +16,6 @@ import {
   amountRangeSqlParts,
   parseAmountRangeParam,
 } from "@/lib/analytics/amount-range";
-import {
-  doubleChargeMerchantKey,
-  findDoubleChargeSuspects,
-  type DoubleChargeCandidate,
-} from "@/lib/double-charge-suspects";
-import { ensureDoubleChargeWatchlistTable } from "@/lib/ensure-double-charge-watchlist";
-import { doubleChargeWatchlistExclusions } from "@/lib/db/schema";
 import { logServerError } from "@/lib/safe-error";
 import { df } from "@/lib/crypto/encryption";
 import { parseDiscretionaryType } from "@/lib/discretionary-type";
@@ -241,7 +236,7 @@ export async function GET(request: NextRequest) {
       resilientQuery(() =>
         db
           .select({
-            sumAbs: sql<string>`COALESCE(SUM(ABS(CAST(${transactions.baseAmount} AS numeric))), 0)`,
+            sumNet: sql<string>`${flow === "inflow" ? netInflowSumSql() : netOutflowSumSql()}`,
             count: sql<number>`COUNT(*)::int`,
           })
           .from(transactions)
@@ -251,7 +246,7 @@ export async function GET(request: NextRequest) {
       ),
     ]);
 
-    const sumAbs = Number.parseFloat(sumRows[0]?.sumAbs ?? "0") || 0;
+    const sumNet = Number.parseFloat(sumRows[0]?.sumNet ?? "0") || 0;
     const matchCount = sumRows[0]?.count ?? rows.length;
 
     const data = rows.map((row) => ({
@@ -261,63 +256,14 @@ export async function GET(request: NextRequest) {
       accountName: df(row.accountName),
     }));
 
-    let enriched = data;
-    if (data.length > 0) {
-      await ensureDoubleChargeWatchlistTable();
-      const exclusionRows = await resilientQuery(() =>
-        db
-          .select({ merchantKey: doubleChargeWatchlistExclusions.merchantKey })
-          .from(doubleChargeWatchlistExclusions)
-          .where(eq(doubleChargeWatchlistExclusions.userId, userId)),
-      );
-      const excludedMerchantKeys = new Set(exclusionRows.map((r) => r.merchantKey));
-      const candidateRows = await resilientQuery(() =>
-        db
-          .select({
-            id: transactions.id,
-            postedDate: transactions.postedDate,
-            merchantName: transactions.merchantName,
-            rawDescription: transactions.rawDescription,
-            baseAmount: transactions.baseAmount,
-            accountId: transactions.accountId,
-            referenceId: transactions.referenceId,
-            isRecurring: transactions.isRecurring,
-            statementId: transactions.statementId,
-          })
-          .from(transactions)
-          .where(and(eq(transactions.userId, userId), excludeCardPaymentsSql(), excludeIgnoredSql())),
-      );
-      const candidates = candidateRows as DoubleChargeCandidate[];
-      const doubleChargeById = findDoubleChargeSuspects(candidates, { excludedMerchantKeys });
-      const candidatesById = new Map(candidates.map((r) => [r.id, r]));
-      enriched = data.map((row) => {
-        const suspect = doubleChargeById.get(row.id);
-        if (!suspect) return row;
-        const src = candidatesById.get(row.id);
-        return {
-          ...row,
-          doubleChargeSuspect: {
-            ...suspect,
-            merchantKey: src
-              ? doubleChargeMerchantKey(src.merchantName, src.rawDescription)
-              : doubleChargeMerchantKey(row.merchantName, row.rawDescription),
-            displayName:
-              src?.merchantName?.trim() ||
-              row.merchantName?.trim() ||
-              src?.rawDescription?.trim().slice(0, 64) ||
-              row.rawDescription.trim().slice(0, 64),
-          },
-        };
-      });
-    }
-
     return NextResponse.json(
       {
-        data: enriched,
-        total: enriched.length,
+        data,
+        total: data.length,
         matchCount,
-        sumAbs,
-        truncated: matchCount > enriched.length,
+        sumNet,
+        sumAbs: sumNet,
+        truncated: matchCount > data.length,
       },
       { headers: NO_STORE },
     );
@@ -328,6 +274,7 @@ export async function GET(request: NextRequest) {
         error: "Failed to load cashflow category transactions",
         data: [],
         total: 0,
+        sumNet: 0,
         sumAbs: 0,
         matchCount: 0,
       },

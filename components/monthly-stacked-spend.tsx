@@ -10,7 +10,8 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { createPortal } from "react-dom";
-import { CalendarRange, CalendarDays, Maximize2, RotateCcw, X } from "lucide-react";
+import { CalendarRange, CalendarDays, Maximize2, X } from "lucide-react";
+import { ResetFiltersButton } from "@/components/reset-filters-button";
 import type {
   MonthlyStack,
   MonthlyStackSegment,
@@ -36,6 +37,7 @@ import {
   chartControlClass,
   chartTooltipShellClass,
 } from "@/lib/chart-ui";
+import { FINTRK_TRANSACTIONS_CHANGED } from "@/lib/notify-transactions-changed";
 import { cn } from "@/lib/utils";
 
 const REF_LINE_INCOME = "#39FF14";
@@ -188,7 +190,9 @@ function aggregateMonthsToYears(months: MonthlyStack[]): MonthlyStack[] {
           count: v.count,
         }))
         .sort((a, b) => b.amount - a.amount);
-      const total = Math.round(segments.reduce((a, s) => a + s.amount, 0) * 100) / 100;
+      const total = Math.round(
+        segments.reduce((a, s) => a + (s.amount > 0 ? s.amount : 0), 0) * 100,
+      ) / 100;
       return { month: year, total, segments };
     });
 }
@@ -329,7 +333,9 @@ function filterMonthsBySoloCategory(
   if (!soloCategory) return months;
   return months.map((m) => {
     const segments = m.segments.filter((s) => s.name === soloCategory);
-    const total = Math.round(segments.reduce((a, s) => a + s.amount, 0) * 100) / 100;
+    const total = Math.round(
+      segments.reduce((a, s) => a + (s.amount > 0 ? s.amount : 0), 0) * 100,
+    ) / 100;
     return { ...m, segments, total };
   });
 }
@@ -341,7 +347,9 @@ function filterMonthsByHiddenCategories(
   if (hidden.size === 0) return months;
   return months.map((m) => {
     const segments = m.segments.filter((s) => !hidden.has(s.name));
-    const total = Math.round(segments.reduce((a, s) => a + s.amount, 0) * 100) / 100;
+    const total = Math.round(
+      segments.reduce((a, s) => a + (s.amount > 0 ? s.amount : 0), 0) * 100,
+    ) / 100;
     return { ...m, segments, total };
   });
 }
@@ -377,6 +385,9 @@ export function MonthlyStackedSpend({
   const [timeGranularity, setTimeGranularity] = useState<ChartTimeGranularity>("month");
   const [stackBy, setStackBy] = useState<ChartStackBy>("category");
   const stackByBeforeWalkRef = useRef<ChartStackBy>("category");
+  const stacksReq = useRef(0);
+  const drillReq = useRef(0);
+  const hasDataRef = useRef(false);
   const [sizeDraft, setSizeDraft] = useState<{ min: number; max: number }>({
     min: 0,
     max: TXN_SIZE_OPEN,
@@ -407,6 +418,9 @@ export function MonthlyStackedSpend({
       maxAmount: sizeApplied.max,
       soloCategory: stackBy === "category" ? soloCategory : null,
       hiddenCategories: [...hiddenCategories],
+      monthFrom: null,
+      monthTo: null,
+      taxonomy: null,
       stackBy,
     });
   }, [
@@ -519,85 +533,113 @@ export function MonthlyStackedSpend({
     [],
   );
 
-  useEffect(() => {
-    if (!soloCategory) {
-      setDrilldown(null);
-      setDrilldownLoading(false);
-      return;
-    }
-    let cancelled = false;
-    setDrilldownLoading(true);
-    const params = new URLSearchParams();
-    if (timeGranularity === "day") {
-      params.set("granularity", "day");
-      params.set("days", String(DAILY_WALK_DAYS));
-    } else {
-      params.set("months", String(monthsCount));
-    }
-    params.set("category", soloCategory);
-    if (sizeReady) {
+  const stackParams = useCallback(
+    (category?: string | null) => {
+      const params = new URLSearchParams();
+      if (timeGranularity === "day") {
+        params.set("granularity", "day");
+        params.set("days", String(DAILY_WALK_DAYS));
+      } else {
+        params.set("months", String(monthsCount));
+      }
+      if (category) params.set("category", category);
       if (sizeApplied.min > 0) params.set("minAmount", String(sizeApplied.min));
       if (sizeApplied.max < TXN_SIZE_OPEN) params.set("maxAmount", String(sizeApplied.max));
-    }
-    fetch(`/api/analytics/monthly-stacks?${params}`)
-      .then((r) => r.json())
-      .then((j: MonthlyStacksResponse | { error: string }) => {
-        if (cancelled) return;
+      return params;
+    },
+    [timeGranularity, monthsCount, sizeApplied.min, sizeApplied.max],
+  );
+
+  const loadMain = useCallback(
+    async (mode: "replace" | "background") => {
+      const req = ++stacksReq.current;
+      if (mode === "replace") {
+        setLoading(true);
+        setData(null);
+      }
+      try {
+        const r = await fetch(`/api/analytics/monthly-stacks?${stackParams()}`, {
+          cache: "no-store",
+        });
+        const j = (await r.json()) as MonthlyStacksResponse | { error: string };
+        if (req !== stacksReq.current) return;
         if ("error" in j) {
-          setDrilldown(null);
-        } else {
-          setDrilldown(j);
+          if (mode === "replace") {
+            setError(j.error);
+            setData(null);
+          }
+          return;
         }
-      })
-      .catch(() => {
-        if (!cancelled) setDrilldown(null);
-      })
-      .finally(() => {
-        if (!cancelled) setDrilldownLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [soloCategory, monthsCount, timeGranularity, sizeReady, sizeApplied]);
+        setData(j);
+        setError(null);
+      } catch {
+        if (req !== stacksReq.current) return;
+        if (mode === "replace") setError("Network error");
+      } finally {
+        if (req === stacksReq.current) setLoading(false);
+      }
+    },
+    [stackParams],
+  );
+
+  const loadDrill = useCallback(
+    async (mode: "replace" | "background") => {
+      if (!soloCategory) {
+        drillReq.current += 1;
+        setDrilldown(null);
+        setDrilldownLoading(false);
+        return;
+      }
+      const req = ++drillReq.current;
+      if (mode === "replace") setDrilldownLoading(true);
+      try {
+        const r = await fetch(`/api/analytics/monthly-stacks?${stackParams(soloCategory)}`, {
+          cache: "no-store",
+        });
+        const j = (await r.json()) as MonthlyStacksResponse | { error: string };
+        if (req !== drillReq.current) return;
+        if ("error" in j) {
+          if (mode === "replace") setDrilldown(null);
+          return;
+        }
+        setDrilldown(j);
+      } catch {
+        if (req !== drillReq.current) return;
+        if (mode === "replace") setDrilldown(null);
+      } finally {
+        if (req === drillReq.current) setDrilldownLoading(false);
+      }
+    },
+    [soloCategory, stackParams],
+  );
 
   useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setData(null);
-    const params = new URLSearchParams();
-    if (timeGranularity === "day") {
-      params.set("granularity", "day");
-      params.set("days", String(DAILY_WALK_DAYS));
-    } else {
-      params.set("months", String(monthsCount));
-    }
-    if (sizeReady) {
-      if (sizeApplied.min > 0) params.set("minAmount", String(sizeApplied.min));
-      if (sizeApplied.max < TXN_SIZE_OPEN) params.set("maxAmount", String(sizeApplied.max));
-    }
-    fetch(`/api/analytics/monthly-stacks?${params}`)
-      .then((r) => r.json())
-      .then((j: MonthlyStacksResponse | { error: string }) => {
-        if (cancelled) return;
-        if ("error" in j) {
-          setError(j.error);
-          setData(null);
-        } else {
-          setData(j);
-          setError(null);
-        }
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setError("Network error");
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+    void loadMain("replace");
     return () => {
-      cancelled = true;
+      stacksReq.current += 1;
     };
-  }, [monthsCount, timeGranularity, sizeReady, sizeApplied.min, sizeApplied.max]);
+  }, [loadMain]);
+
+  useEffect(() => {
+    void loadDrill("replace");
+    return () => {
+      drillReq.current += 1;
+    };
+  }, [loadDrill]);
+
+  useEffect(() => {
+    hasDataRef.current = data != null;
+  }, [data]);
+
+  useEffect(() => {
+    const onChanged = () => {
+      const mode = hasDataRef.current ? "background" : "replace";
+      void loadMain(mode);
+      void loadDrill(mode);
+    };
+    window.addEventListener(FINTRK_TRANSACTIONS_CHANGED, onChanged);
+    return () => window.removeEventListener(FINTRK_TRANSACTIONS_CHANGED, onChanged);
+  }, [loadMain, loadDrill]);
 
   const amountFilterActive =
     sizeReady && (sizeApplied.min > 0 || sizeApplied.max < TXN_SIZE_OPEN);
@@ -895,33 +937,6 @@ function ChartRefLineLegend({
   );
 }
 
-function ChartResetFiltersButton({
-  onClick,
-  dirty,
-}: {
-  onClick: () => void;
-  dirty: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={!dirty}
-      className={cn(
-        "pointer-events-auto grid w-7 shrink-0 place-items-center transition-colors",
-        chartControlClass,
-        dirty
-          ? "hover:border-[#0BC18D]/40 hover:bg-chart-hover hover:text-[#0BC18D]"
-          : "cursor-default opacity-35",
-      )}
-      aria-label="Reset all chart filters"
-      title="Reset all"
-    >
-      <RotateCcw className="h-3.5 w-3.5" aria-hidden />
-    </button>
-  );
-}
-
 function ChartTimeGranularityToggle({
   value,
   onChange,
@@ -1089,6 +1104,9 @@ function ChartCardHeader({
   return (
     <CardHeader className="flex min-h-7 shrink-0 items-center justify-between gap-x-3 px-3 pb-2 pt-2">
       <div className="flex h-7 min-w-0 items-center justify-start gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        {onResetFilters ? (
+          <ResetFiltersButton onClick={onResetFilters} disabled={!filtersDirty} />
+        ) : null}
         {onTimeGranularityChange ? (
           <ChartTimeGranularityToggle
             value={timeGranularity}
@@ -1117,9 +1135,6 @@ function ChartCardHeader({
           />
         ) : null}
         {onExpand ? <ExpandChartButton onClick={onExpand} /> : null}
-        {onResetFilters ? (
-          <ChartResetFiltersButton onClick={onResetFilters} dirty={filtersDirty} />
-        ) : null}
       </div>
     </CardHeader>
   );
@@ -1200,6 +1215,9 @@ function FullscreenChartModal({
     >
       <div className="flex min-h-7 shrink-0 items-center justify-between gap-x-3 border-b border-chart-border px-5 py-3 sm:px-8">
         <div className="flex h-7 min-w-0 items-center justify-start gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          {onResetFilters ? (
+            <ResetFiltersButton onClick={onResetFilters} disabled={!filtersDirty} />
+          ) : null}
           <ChartTimeGranularityToggle
             value={timeGranularity}
             onChange={onTimeGranularityChange}
@@ -1215,9 +1233,6 @@ function FullscreenChartModal({
           ) : null}
         </div>
         <div className="flex h-7 items-center justify-end gap-1.5">
-          {onResetFilters ? (
-            <ChartResetFiltersButton onClick={onResetFilters} dirty={filtersDirty} />
-          ) : null}
           <button
             type="button"
             onClick={onClose}
@@ -1968,7 +1983,10 @@ function MonthBar({
   barLabelFont?: number;
   totalFont?: number;
 }) {
-  if (month.total <= 0) {
+  const drawable = month.segments.filter((s) => s.amount > 0);
+  const drawnTotal =
+    Math.round(drawable.reduce((a, s) => a + s.amount, 0) * 100) / 100;
+  if (drawnTotal <= 0) {
     if (showWalkFootprint) {
       const rx = Math.max(1.6, Math.min(3.2, barW * 0.45));
       return (
@@ -2008,7 +2026,7 @@ function MonthBar({
 
   /** Stack from bottom up. Pre-compute pixel rects so labels can be placed accurately. */
   let cursorVal = 0;
-  const stackRects = month.segments.map((s) => {
+  const stackRects = drawable.map((s) => {
     const yStart = yToPx(cursorVal);
     cursorVal += s.amount;
     const yEnd = yToPx(cursorVal);
@@ -2016,7 +2034,7 @@ function MonthBar({
   });
 
   /** Total label sits above the top segment. */
-  const topY = yToPx(month.total);
+  const topY = yToPx(drawnTotal);
   const periodLabel = formatPeriodKeyLabel(month.month);
 
   const emitHover = (
@@ -2024,7 +2042,7 @@ function MonthBar({
     seg: MonthlyStackSegment,
   ) => {
     if (!onSegmentHover) return;
-    const pct = month.total > 0 ? (seg.amount / month.total) * 100 : 0;
+    const pct = drawnTotal > 0 ? (seg.amount / drawnTotal) * 100 : 0;
     onSegmentHover({
       clientX: e.clientX,
       clientY: e.clientY,
@@ -2143,7 +2161,7 @@ function MonthBar({
                 strokeWidth: inside ? 3 : 2.5,
               }}
             >
-              {compact(month.total)}
+              {compact(drawnTotal)}
             </text>
           );
         })()}

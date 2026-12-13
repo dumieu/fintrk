@@ -7,11 +7,11 @@ import {
 } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
-  Plus, Pencil, Trash2, Check, X,
+  Plus, Pencil, Trash2, Check, X, Lock,
   Loader2,
 } from "lucide-react";
 import type { CategoryFlowTheme } from "@/lib/category-flow-theme";
-import { isReservedOtherOutflowCategoryName, isMiscFlow } from "@/lib/reserved-user-categories";
+import { isReservedOtherOutflowCategoryName, isMiscFlow, isImmutableCategoryName } from "@/lib/reserved-user-categories";
 import type { FlowType } from "@/lib/default-categories";
 import { FLOW_LABELS, FLOW_TOOLTIPS, FLOW_COLORS } from "@/lib/default-categories";
 import {
@@ -22,6 +22,8 @@ import {
   type CategorySlicerOption,
 } from "@/components/category-slicer";
 import { cn } from "@/lib/utils";
+import { buildCategoryPalette, categoryBaseColor } from "@/lib/category-palette";
+import { TransactionCategoryIcon } from "@/components/transaction-category-icon";
 
 /* ════════════════════════════════ TYPES ══════════════════════════════════ */
 
@@ -91,6 +93,12 @@ function isLockedCategory(categories: CategoryItem[], targetId: number): boolean
     if ((isMiscFlow(c.flowType) || isReservedOtherOutflowCategoryName(c.name)) && c.subcategories.some((s) => s.id === targetId)) return true;
   }
   return false;
+}
+
+/** Top-level Travel, Shopping, Household, Education, Tax, Entertainment. Children stay editable. */
+function isSealedCategory(categories: CategoryItem[], targetId: number): boolean {
+  const cat = categories.find((c) => c.id === targetId);
+  return cat != null && isImmutableCategoryName(cat.name);
 }
 
 function subcategoryPillClasses(
@@ -357,9 +365,23 @@ function NewCategoryFlowPicker({ onSelect }: { onSelect: (ft: FlowType) => void 
 
 /* ═══════════════════════════ MAIN COMPONENT ══════════════════════════════ */
 
-export function CategoryTableManager({ embedded = false }: { embedded?: boolean }) {
+export function CategoryTableManager({
+  embedded = false,
+  onCategoriesChange,
+}: {
+  embedded?: boolean;
+  /** Called with the full list after it loads and after every change made here. */
+  onCategoriesChange?: (categories: CategoryItem[]) => void;
+}) {
   const [categories, setCategories] = useState<CategoryItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const onCategoriesChangeRef = useRef(onCategoriesChange);
+  useEffect(() => {
+    onCategoriesChangeRef.current = onCategoriesChange;
+  });
+  useEffect(() => {
+    if (!loading) onCategoriesChangeRef.current?.(categories);
+  }, [categories, loading]);
 
   /** Mind-map parent flow (inflow / savings / outflow / other). `null` = all. */
   const [metaFlowFilter, setMetaFlowFilter] = useState<CategoryFlowTheme | null>(null);
@@ -422,7 +444,7 @@ export function CategoryTableManager({ embedded = false }: { embedded?: boolean 
 
   useEffect(() => {
     if (editId == null) return;
-    if (isLockedCategory(categories, editId)) setEditId(null);
+    if (isLockedCategory(categories, editId) || isSealedCategory(categories, editId)) setEditId(null);
   }, [editId, categories]);
 
   useEffect(() => {
@@ -535,7 +557,8 @@ export function CategoryTableManager({ embedded = false }: { embedded?: boolean 
   // CRUD — optimistic-first, then persist in the background.
 
   const renameCat = useCallback(async (id: number, name: string) => {
-    if (isLockedCategory(categories, id)) return;
+    if (isLockedCategory(categories, id) || isSealedCategory(categories, id)) return;
+    if (categories.some((c) => c.id === id) && isImmutableCategoryName(name)) return;
     setEditId(null);
     setActiveSubPillId(null);
 
@@ -562,7 +585,7 @@ export function CategoryTableManager({ embedded = false }: { embedded?: boolean 
   }, [categories]);
 
   const addCategory = useCallback(async (name: string, parentId?: number, flowType?: FlowType) => {
-    if (parentId == null && isReservedOtherOutflowCategoryName(name)) return;
+    if (parentId == null && (isReservedOtherOutflowCategoryName(name) || isImmutableCategoryName(name))) return;
     if (parentId != null) {
       const parent = categories.find((c) => c.id === parentId);
       if (parent && (isMiscFlow(parent.flowType) || isReservedOtherOutflowCategoryName(parent.name))) return;
@@ -630,7 +653,7 @@ export function CategoryTableManager({ embedded = false }: { embedded?: boolean 
   const confirmDelete = useCallback(async () => {
     if (!delConfirm) return;
     const { id } = delConfirm;
-    if (isLockedCategory(categories, id)) {
+    if (isLockedCategory(categories, id) || isSealedCategory(categories, id)) {
       setDelConfirm(null);
       return;
     }
@@ -669,6 +692,9 @@ export function CategoryTableManager({ embedded = false }: { embedded?: boolean 
       } catch { /* ignore */ }
     }
   }, [delConfirm, categories]);
+
+  /** Same colors the transactions table and charts use. */
+  const palette = useMemo(() => buildCategoryPalette(categories), [categories]);
 
   // Stats
   const totalCats = categories.length;
@@ -802,9 +828,10 @@ export function CategoryTableManager({ embedded = false }: { embedded?: boolean 
         {/* Category sections — 1 col on phones, 2 cols from md when container fits */}
         <div className="grid grid-cols-1 gap-2 sm:gap-3 md:grid-cols-2 md:gap-3">
           {displayCategories.map((cat) => {
-            const catColor = cat.color ?? "#808080";
+            const catColor = categoryBaseColor(cat.name);
             const isOutflow = cat.flowType === "outflow";
             const cardLocked = isMiscFlow(cat.flowType) || isReservedOtherOutflowCategoryName(cat.name);
+            const nameSealed = isImmutableCategoryName(cat.name);
 
             return (
               <div
@@ -813,7 +840,7 @@ export function CategoryTableManager({ embedded = false }: { embedded?: boolean 
               >
                 {/* Category header */}
                 <div className="group/cat flex min-h-11 min-w-0 flex-wrap items-center gap-x-3 gap-y-1 px-4 py-1.5 hover:bg-chart-muted/60 transition-colors">
-                  {editId === cat.id && !cardLocked ? (
+                  {editId === cat.id && !cardLocked && !nameSealed ? (
                     <InlineInput
                       value={cat.name}
                       onSave={(name) => renameCat(cat.id, name)}
@@ -822,6 +849,7 @@ export function CategoryTableManager({ embedded = false }: { embedded?: boolean 
                     />
                   ) : (
                     <>
+                      <TransactionCategoryIcon categoryName={cat.name} subcategoryName={null} size="xs" color={catColor} />
                       <span className="min-w-0 truncate text-sm font-medium text-foreground">
                         {cat.name}
                         <span className="font-medium text-muted-foreground tabular-nums">
@@ -841,7 +869,15 @@ export function CategoryTableManager({ embedded = false }: { embedded?: boolean 
                         </button>
                       ) : null}
                       <span className="min-w-2 flex-1" aria-hidden />
-                      {!cardLocked ? (
+                      {nameSealed && !cardLocked ? (
+                        <span
+                          className="inline-flex shrink-0 items-center text-muted-foreground/50"
+                          title="This category can't be renamed or deleted"
+                        >
+                          <Lock className="h-3 w-3" />
+                        </span>
+                      ) : null}
+                      {!cardLocked && !nameSealed ? (
                         <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/cat:opacity-100">
                           <button
                             type="button"
@@ -882,6 +918,11 @@ export function CategoryTableManager({ embedded = false }: { embedded?: boolean 
                               subcategoryPillClasses(sub.subcategoryType, isOutflow),
                             ].join(" ")}
                           >
+                            <span
+                              className="mr-1.5 h-2 w-2 shrink-0 rounded-full"
+                              style={{ background: palette.sub(cat.name, sub.name) }}
+                              aria-hidden
+                            />
                             {sub.name}
                           </span>
                         ) : activeSubPillId === sub.id ? (
@@ -937,6 +978,11 @@ export function CategoryTableManager({ embedded = false }: { embedded?: boolean 
                               subcategoryPillClasses(sub.subcategoryType, isOutflow),
                             ].join(" ")}
                           >
+                            <span
+                              className="mr-1.5 h-2 w-2 shrink-0 rounded-full"
+                              style={{ background: palette.sub(cat.name, sub.name) }}
+                              aria-hidden
+                            />
                             {sub.name}
                           </button>
                         ),

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { EyeOff, Loader2, RotateCcw, Tag, Receipt } from "lucide-react";
 
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { dispatchTransactionsChanged } from "@/lib/notify-transactions-changed";
 import { Button } from "@/components/ui/button";
 
 interface IgnoreRule {
@@ -47,6 +48,7 @@ export function IgnoredTransactionsPanel() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(typeof data?.error === "string" ? data.error : "Failed to restore.");
       setRules((prev) => prev.filter((r) => r.id !== id));
+      dispatchTransactionsChanged();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to restore.");
     } finally {

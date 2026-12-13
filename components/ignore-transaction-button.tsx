@@ -12,6 +12,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { dispatchTransactionsChanged } from "@/lib/notify-transactions-changed";
 import { transactionDisplayName, transactionMerchantKey } from "@/lib/transaction-merchant-key";
 import { cn } from "@/lib/utils";
 
@@ -70,6 +71,7 @@ export function IgnoreTransactionButton({
       if (!res.ok) throw new Error(typeof data?.error === "string" ? data.error : "Failed to ignore.");
       setOpen(false);
       onIgnored?.({ transactionId, scope, nameKey });
+      dispatchTransactionsChanged();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to ignore.");
     } finally {

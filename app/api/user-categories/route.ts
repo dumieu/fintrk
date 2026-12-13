@@ -12,7 +12,7 @@ import {
 import { eq, and, isNull, inArray } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { ensureUserCategories } from "@/lib/ensure-user-categories";
-import { isReservedOtherOutflowCategoryName, isMiscFlow } from "@/lib/reserved-user-categories";
+import { isReservedOtherOutflowCategoryName, isMiscFlow, isImmutableCategoryName } from "@/lib/reserved-user-categories";
 import { logServerError } from "@/lib/safe-error";
 import { z } from "zod";
 import type { FlowType } from "@/lib/default-categories";
@@ -153,7 +153,10 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Invalid input" }, { status: 400, headers: NO_STORE });
     }
 
-    if (parsed.data.parentId == null && isReservedOtherOutflowCategoryName(parsed.data.name)) {
+    if (
+      parsed.data.parentId == null &&
+      (isReservedOtherOutflowCategoryName(parsed.data.name) || isImmutableCategoryName(parsed.data.name))
+    ) {
       return NextResponse.json({ error: "Reserved category" }, { status: 403, headers: NO_STORE });
     }
 
@@ -265,12 +268,17 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ error: "Reserved category" }, { status: 403, headers: NO_STORE });
     }
 
-    if (
-      parsed.data.name !== undefined &&
-      isReservedOtherOutflowCategoryName(parsed.data.name) &&
-      !isReservedOtherOutflowCategoryName(existing.name)
-    ) {
-      return NextResponse.json({ error: "Reserved category name" }, { status: 403, headers: NO_STORE });
+    if (parsed.data.name !== undefined && existing.parentId == null) {
+      const next = parsed.data.name.trim();
+      const unchanged = existing.name.trim() === next;
+      if (
+        !unchanged &&
+        (isImmutableCategoryName(existing.name) ||
+          isImmutableCategoryName(next) ||
+          (isReservedOtherOutflowCategoryName(next) && !isReservedOtherOutflowCategoryName(existing.name)))
+      ) {
+        return NextResponse.json({ error: "Reserved category name" }, { status: 403, headers: NO_STORE });
+      }
     }
 
     const setPayload: Record<string, unknown> = {};
@@ -358,13 +366,17 @@ export async function DELETE(request: NextRequest) {
 
     const [owned] = await resilientQuery(() =>
       db
-        .select({ id: userCategories.id })
+        .select({ id: userCategories.id, name: userCategories.name, parentId: userCategories.parentId })
         .from(userCategories)
         .where(and(eq(userCategories.id, id), eq(userCategories.userId, userId)))
         .limit(1),
     );
     if (!owned) {
       return NextResponse.json({ error: "Category not found" }, { status: 404, headers: NO_STORE });
+    }
+
+    if (owned.parentId == null && isImmutableCategoryName(owned.name)) {
+      return NextResponse.json({ error: "Reserved category" }, { status: 403, headers: NO_STORE });
     }
 
     if (await userCategoryLockedById(userId, id)) {

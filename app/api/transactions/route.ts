@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAppAuth } from "@/lib/auth-resilient";
 import { db, resilientQuery } from "@/lib/db";
-import { transactions, accounts, statements, userCategories, merchantWarningRules, merchantLabelRules, doubleChargeWatchlistExclusions, transactionIgnores } from "@/lib/db/schema";
+import { transactions, accounts, statements, userCategories, merchantWarningRules, merchantLabelRules, transactionIgnores } from "@/lib/db/schema";
 import { eq, and, gte, lte, ilike, or, desc, asc, sql, count, isNull, isNotNull, ne, inArray } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { transactionFiltersSchema, updateCategorySchema, deleteTransactionsSchema, patchTransactionSchema } from "@/lib/validations/transaction";
@@ -11,15 +11,6 @@ import { ensureTransactionWarningFlagColumn } from "@/lib/ensure-transaction-war
 import { ensureTransactionIgnoresTable } from "@/lib/ensure-transaction-ignores";
 import { excludeCardPaymentsSql, excludeIgnoredSql } from "@/lib/db/excluded-transactions";
 import { eqTransactionMerchantKey, transactionMerchantKey } from "@/lib/transaction-merchant-key";
-import {
-  findDoubleChargeSuspects,
-  summarizeDoubleChargeMerchants,
-  doubleChargeMerchantKey,
-  type DoubleChargeCandidate,
-  type DoubleChargeMerchantSummary,
-  type DoubleChargeSuspectMeta,
-} from "@/lib/double-charge-suspects";
-import { ensureDoubleChargeWatchlistTable } from "@/lib/ensure-double-charge-watchlist";
 import { ensureIngestSchema } from "@/lib/ingest/ensure-schema";
 import { recordDeletions, recordUserAction, type ActedRow } from "@/lib/ingest/automations";
 
@@ -124,6 +115,23 @@ export async function GET(request: NextRequest) {
 
     if (f.accountId) conditions.push(eq(transactions.accountId, f.accountId));
     if (f.categoryId) conditions.push(eq(transactions.categoryId, f.categoryId));
+    if (f.categoryGroupId) {
+      const groupRows = await resilientQuery(() =>
+        db
+          .select({ id: userCategories.id })
+          .from(userCategories)
+          .where(and(
+            eq(userCategories.userId, userId),
+            or(eq(userCategories.id, f.categoryGroupId!), eq(userCategories.parentId, f.categoryGroupId!)),
+          )),
+      );
+      const groupIds = groupRows.map((r) => r.id);
+      if (groupIds.length === 0) {
+        conditions.push(sql`1 = 0`);
+      } else {
+        conditions.push(inArray(transactions.categoryId, groupIds));
+      }
+    }
     if (f.dateFrom) conditions.push(gte(transactions.postedDate, f.dateFrom));
     if (f.dateTo) conditions.push(lte(transactions.postedDate, f.dateTo));
     if (f.countryIso) conditions.push(eq(transactions.countryIso, f.countryIso));
@@ -163,54 +171,11 @@ export async function GET(request: NextRequest) {
     if (f.isRecurring !== undefined) conditions.push(eq(transactions.isRecurring, f.isRecurring === "true"));
     if (f.warningOnly === "true") conditions.push(eq(transactions.warningFlag, true));
 
-    let doubleChargeById: Map<string, DoubleChargeSuspectMeta> | null = null;
-    let doubleChargeSuspectMerchants: DoubleChargeMerchantSummary[] | undefined;
-    let doubleChargeCandidatesById: Map<string, DoubleChargeCandidate> | null = null;
-    if (f.doubleChargeSuspects === "true") {
-      await ensureDoubleChargeWatchlistTable();
-      const exclusionRows = await resilientQuery(() =>
-        db
-          .select({ merchantKey: doubleChargeWatchlistExclusions.merchantKey })
-          .from(doubleChargeWatchlistExclusions)
-          .where(eq(doubleChargeWatchlistExclusions.userId, userId)),
-      );
-      const excludedMerchantKeys = new Set(exclusionRows.map((r) => r.merchantKey));
-
-      const candidateRows = await resilientQuery(() =>
-        db
-          .select({
-            id: transactions.id,
-            postedDate: transactions.postedDate,
-            merchantName: transactions.merchantName,
-            rawDescription: transactions.rawDescription,
-            baseAmount: transactions.baseAmount,
-            accountId: transactions.accountId,
-            referenceId: transactions.referenceId,
-            isRecurring: transactions.isRecurring,
-            statementId: transactions.statementId,
-          })
-          .from(transactions)
-          .where(and(eq(transactions.userId, userId), excludeCardPaymentsSql(), excludeIgnoredSql())),
-      );
-      const candidates = candidateRows as DoubleChargeCandidate[];
-      doubleChargeCandidatesById = new Map(candidates.map((r) => [r.id, r]));
-      doubleChargeById = findDoubleChargeSuspects(candidates, { excludedMerchantKeys });
-      doubleChargeSuspectMerchants = summarizeDoubleChargeMerchants(candidates, doubleChargeById);
-
-      let suspectIds = [...doubleChargeById.keys()];
-      if (f.doubleChargeMerchant) {
-        const merchantFilter = f.doubleChargeMerchant;
-        suspectIds = suspectIds.filter((id) => {
-          const row = candidates.find((r) => r.id === id);
-          if (!row) return false;
-          return doubleChargeMerchantKey(row.merchantName, row.rawDescription) === merchantFilter;
-        });
-      }
-      if (suspectIds.length === 0) {
-        conditions.push(sql`1 = 0`);
-      } else {
-        conditions.push(inArray(transactions.id, suspectIds));
-      }
+    const merchantKey = f.merchant?.trim().toLowerCase() ?? "";
+    if (merchantKey) conditions.push(eqTransactionMerchantKey(merchantKey));
+    const labelKey = f.label?.trim().toLowerCase() ?? "";
+    if (labelKey) {
+      conditions.push(sql`lower(btrim(${transactions.label})) = ${labelKey}`);
     }
 
     if (f.search) {
@@ -227,20 +192,59 @@ export async function GET(request: NextRequest) {
 
     const where = and(...conditions);
     const totalsWhere = and(...conditions, excludeCardPaymentsSql());
+
+    // The category overview lists one category at a time; totals stay whole.
+    let listWhere = where;
+    if (f.listGroupId !== undefined) {
+      if (f.listGroupId === -1) {
+        listWhere = and(...conditions, sql`1 = 0`);
+      } else if (f.listGroupId === 0) {
+        listWhere = and(...conditions, isNull(transactions.categoryId));
+      } else {
+        const listRows = await resilientQuery(() =>
+          db
+            .select({ id: userCategories.id })
+            .from(userCategories)
+            .where(and(
+              eq(userCategories.userId, userId),
+              or(eq(userCategories.id, f.listGroupId!), eq(userCategories.parentId, f.listGroupId!)),
+            )),
+        );
+        const listIds = listRows.map((r) => r.id);
+        listWhere =
+          listIds.length === 0
+            ? and(...conditions, sql`1 = 0`)
+            : and(...conditions, inArray(transactions.categoryId, listIds));
+      }
+    }
     const needsAccountJoin = Boolean(f.accountKind || acctDigits.length > 0);
 
     const txnCategory = alias(userCategories, "txn_category");
     const parentCategory = alias(userCategories, "parent_category");
 
-    const sortCol = {
-      posted_date: transactions.postedDate,
-      base_amount: transactions.baseAmount,
-      merchant_name: transactions.merchantName,
-      category: txnCategory.name,
-    }[f.sortBy] ?? transactions.postedDate;
-
     const orderFn = f.sortDir === "asc" ? asc : desc;
     const offset = (f.page - 1) * f.limit;
+
+    /**
+     * Category and merchant sorts keep each group together (top-level category,
+     * then subcategory; or merchant), newest first inside the group, so the
+     * table can show them as complete, contiguous groups while paging.
+     */
+    const categoryGroupName = sql<string>`lower(coalesce(${parentCategory.name}, ${txnCategory.name}, 'zzzz'))`;
+    const merchantGroupName = sql<string>`lower(coalesce(nullif(trim(${transactions.merchantName}), ''), ${transactions.rawDescription}))`;
+    const orderBy =
+      f.sortBy === "category"
+        ? [
+            orderFn(categoryGroupName),
+            orderFn(sql`lower(coalesce(${txnCategory.name}, ''))`),
+            desc(transactions.postedDate),
+            desc(transactions.id),
+          ]
+        : f.sortBy === "merchant_name"
+          ? [orderFn(merchantGroupName), desc(transactions.postedDate), desc(transactions.id)]
+          : f.sortBy === "base_amount"
+            ? [orderFn(sql`cast(${transactions.baseAmount} as numeric)`), orderFn(transactions.id)]
+            : [orderFn(transactions.postedDate), orderFn(transactions.id)];
 
     const amountAggQuery = () =>
       (needsAccountJoin
@@ -280,7 +284,50 @@ export async function GET(request: NextRequest) {
             .from(transactions)
             .where(where);
 
-    const [data, totalResult, amountTotals, statementCountResult] = await Promise.all([
+    /**
+     * Money in and out per category for the whole filtered set. Sent with the
+     * first page only. Card payments are listed but flagged, because the totals leave them out.
+     */
+    const categoryBreakdownQuery = () =>
+      db
+        .select({
+          categoryId: transactions.categoryId,
+          categoryName: sql<string | null>`coalesce(${parentCategory.name}, ${txnCategory.name})`,
+          subcategoryName: sql<string | null>`case when ${parentCategory.id} is not null then ${txnCategory.name} else null end`,
+          groupId: sql<number | null>`coalesce(${parentCategory.id}, ${txnCategory.id})`,
+          currency: transactions.baseCurrency,
+          outSum: sql<string>`coalesce(sum(case when cast(${transactions.baseAmount} as numeric) < 0 then -cast(${transactions.baseAmount} as numeric) else 0 end), 0)::text`,
+          inSum: sql<string>`coalesce(sum(case when cast(${transactions.baseAmount} as numeric) > 0 then cast(${transactions.baseAmount} as numeric) else 0 end), 0)::text`,
+          count: sql<number>`count(*)::int`,
+          cardPayment: sql<boolean>`coalesce(${txnCategory.slug} = 'card-payments', false)`,
+        })
+        .from(transactions)
+        .leftJoin(accounts, and(eq(transactions.accountId, accounts.id), eq(accounts.userId, userId)))
+        .leftJoin(
+          txnCategory,
+          and(eq(transactions.categoryId, txnCategory.id), eq(txnCategory.userId, userId)),
+        )
+        .leftJoin(
+          parentCategory,
+          and(eq(txnCategory.parentId, parentCategory.id), eq(parentCategory.userId, userId)),
+        )
+        .where(where)
+        .groupBy(
+          transactions.categoryId,
+          txnCategory.id,
+          txnCategory.name,
+          txnCategory.slug,
+          parentCategory.id,
+          parentCategory.name,
+          transactions.baseCurrency,
+        );
+
+    // Scroll pages ask for rows only: counts and totals describe the whole filter
+    // and the client already holds them from page 1.
+    const rowsOnly = f.page > 1 && request.nextUrl.searchParams.get("rowsOnly") === "1";
+    const skip = Promise.resolve(null);
+
+    const [data, totalResult, amountTotals, statementCountResult, categoryBreakdown, listTotalResult] = await Promise.all([
       resilientQuery(() =>
         db
           .select({
@@ -335,64 +382,76 @@ export async function GET(request: NextRequest) {
             parentCategory,
             and(eq(txnCategory.parentId, parentCategory.id), eq(parentCategory.userId, userId)),
           )
-          .where(where)
-          .orderBy(orderFn(sortCol), orderFn(transactions.id))
+          .where(listWhere)
+          .orderBy(...orderBy)
           .limit(f.limit)
           .offset(offset),
       ),
-      resilientQuery(() =>
-        needsAccountJoin
-          ? db
-            .select({ total: count() })
-            .from(transactions)
-            .leftJoin(accounts, and(eq(transactions.accountId, accounts.id), eq(accounts.userId, userId)))
-            .where(where)
-          : db.select({ total: count() }).from(transactions).where(where),
-      ),
-      resilientQuery(amountAggQuery),
-      resilientQuery(statementCountQuery),
+      rowsOnly
+        ? skip
+        : resilientQuery(() =>
+            needsAccountJoin
+              ? db
+                .select({ total: count() })
+                .from(transactions)
+                .leftJoin(accounts, and(eq(transactions.accountId, accounts.id), eq(accounts.userId, userId)))
+                .where(where)
+              : db.select({ total: count() }).from(transactions).where(where),
+          ),
+      rowsOnly ? skip : resilientQuery(amountAggQuery),
+      rowsOnly ? skip : resilientQuery(statementCountQuery),
+      f.page === 1 ? resilientQuery(categoryBreakdownQuery) : Promise.resolve(null),
+      f.listGroupId === undefined || rowsOnly
+        ? Promise.resolve(null)
+        : resilientQuery(() =>
+            db
+              .select({ total: count() })
+              .from(transactions)
+              .leftJoin(accounts, and(eq(transactions.accountId, accounts.id), eq(accounts.userId, userId)))
+              .where(listWhere),
+          ),
     ]);
 
-    const total = totalResult[0]?.total ?? 0;
-    const statementCount = Number(statementCountResult[0]?.statementCount ?? 0);
+    const total = totalResult ? (totalResult[0]?.total ?? 0) : null;
+    const listTotal = listTotalResult ? (listTotalResult[0]?.total ?? 0) : total;
+    const statementCount = statementCountResult ? Number(statementCountResult[0]?.statementCount ?? 0) : null;
 
     return NextResponse.json(
       {
-        data: data.map((row) => {
-          const suspect = doubleChargeById?.get(row.id);
-          const src = doubleChargeCandidatesById?.get(row.id);
-          return {
-            ...row,
-            note: df(row.note),
-            accountInstitutionName: df(row.accountInstitutionName),
-            accountName: df(row.accountName),
-            ...(suspect
-              ? {
-                  doubleChargeSuspect: {
-                    ...suspect,
-                    merchantKey: src
-                      ? doubleChargeMerchantKey(src.merchantName, src.rawDescription)
-                      : doubleChargeMerchantKey(row.merchantName, row.rawDescription),
-                    displayName:
-                      src?.merchantName?.trim() ||
-                      row.merchantName?.trim() ||
-                      src?.rawDescription?.trim().slice(0, 64) ||
-                      row.rawDescription.trim().slice(0, 64),
-                  },
-                }
-              : {}),
-          };
-        }),
-        total,
-        statementCount,
-        ...(doubleChargeSuspectMerchants ? { doubleChargeSuspectMerchants } : {}),
-        page: f.page,
-        pages: Math.ceil(total / f.limit),
-        amountTotals: amountTotals.map((row) => ({
-          currency: row.currency,
-          creditSum: row.creditSum,
-          debitSum: row.debitSum,
+        data: data.map((row) => ({
+          ...row,
+          note: df(row.note),
+          accountInstitutionName: df(row.accountInstitutionName),
+          accountName: df(row.accountName),
         })),
+        ...(total != null && listTotal != null
+          ? { total, listTotal, statementCount, pages: Math.ceil(listTotal / f.limit) }
+          : {}),
+        page: f.page,
+        ...(amountTotals
+          ? {
+              amountTotals: amountTotals.map((row) => ({
+                currency: row.currency,
+                creditSum: row.creditSum,
+                debitSum: row.debitSum,
+              })),
+            }
+          : {}),
+        ...(categoryBreakdown
+          ? {
+              categoryBreakdown: categoryBreakdown.map((row) => ({
+                categoryId: row.categoryId,
+                groupId: row.groupId,
+                categoryName: row.categoryName,
+                subcategoryName: row.subcategoryName,
+                currency: row.currency,
+                out: parseFloat(row.outSum ?? "0") || 0,
+                in: parseFloat(row.inSum ?? "0") || 0,
+                count: row.count ?? 0,
+                excluded: Boolean(row.cardPayment),
+              })),
+            }
+          : {}),
       },
       { headers: NO_STORE },
     );

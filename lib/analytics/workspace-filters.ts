@@ -3,6 +3,8 @@
  * Mirrors MonthlyStackedSpend fetch + client legend filters.
  */
 
+import { monthKeyToDateRange } from "@/lib/month-date-range";
+
 export type AnalyticsTimeGranularity = "day" | "month" | "year";
 export type AnalyticsStackBy = "category" | "discretionary";
 
@@ -20,6 +22,11 @@ export type AnalyticsChartFilters = {
   soloCategory: string | null;
   hiddenCategories: string[];
   stackBy: AnalyticsStackBy;
+  /** Inclusive YYYY-MM. Null means the full loaded history. */
+  monthFrom: string | null;
+  monthTo: string | null;
+  /** JSON `tax` param. Null means every category, subcategory, and label. */
+  taxonomy: string | null;
 };
 
 export const DEFAULT_ANALYTICS_CHART_FILTERS: AnalyticsChartFilters = {
@@ -31,6 +38,9 @@ export const DEFAULT_ANALYTICS_CHART_FILTERS: AnalyticsChartFilters = {
   soloCategory: null,
   hiddenCategories: [],
   stackBy: "category",
+  monthFrom: null,
+  monthTo: null,
+  taxonomy: null,
 };
 
 /** Build query string for Insights panel API calls. */
@@ -50,7 +60,12 @@ export function analyticsChartFiltersToSearchParams(
     params.set("maxAmount", String(f.maxAmount));
   }
   params.set("stackBy", f.stackBy);
+  if (f.monthFrom && f.monthTo && f.timeGranularity !== "day") {
+    params.set("monthFrom", f.monthFrom);
+    params.set("monthTo", f.monthTo);
+  }
   if (f.soloCategory) params.set("category", f.soloCategory);
+  if (f.taxonomy) params.set("tax", f.taxonomy);
   for (const name of f.hiddenCategories) {
     if (name.trim()) params.append("exclude", name.trim());
   }
@@ -68,8 +83,17 @@ export function analyticsChartFiltersEqual(
   if (a.maxAmount !== b.maxAmount) return false;
   if (a.soloCategory !== b.soloCategory) return false;
   if (a.stackBy !== b.stackBy) return false;
+  if (a.monthFrom !== b.monthFrom) return false;
+  if (a.monthTo !== b.monthTo) return false;
+  if (a.taxonomy !== b.taxonomy) return false;
   if (a.hiddenCategories.length !== b.hiddenCategories.length) return false;
   const as = [...a.hiddenCategories].sort();
   const bs = [...b.hiddenCategories].sort();
   return as.every((v, i) => v === bs[i]);
+}
+
+/** Inclusive dates for drawer drill-downs. Empty when the range is the full history. */
+export function analyticsWindowDates(f: AnalyticsChartFilters): { dateFrom?: string; dateTo?: string } {
+  if (!f.monthFrom || !f.monthTo || f.timeGranularity === "day") return {};
+  return { dateFrom: `${f.monthFrom}-01`, dateTo: monthKeyToDateRange(f.monthTo).dateTo };
 }

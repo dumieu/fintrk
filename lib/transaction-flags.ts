@@ -22,6 +22,54 @@ export function countryDisplayName(iso2: string | null | undefined, locale = "en
   }
 }
 
+/** Names a person might type for a country, besides the display name. */
+const COUNTRY_ALIASES = [
+  "turkey",
+  "turkiye",
+  "türkiye",
+  "czech republic",
+  "czechia",
+  "uae",
+  "uk",
+  "usa",
+  "hong kong",
+  "south korea",
+  "north korea",
+  "ivory coast",
+  "cote d'ivoire",
+];
+
+let countryNames: Set<string> | null = null;
+
+function countryNameSet(): Set<string> {
+  if (countryNames) return countryNames;
+  const names = new Set<string>(COUNTRY_ALIASES);
+  for (let a = 65; a <= 90; a++) {
+    for (let b = 65; b <= 90; b++) {
+      const label = countryLabel(String.fromCharCode(a) + String.fromCharCode(b));
+      if (label) names.add(label.toLowerCase());
+    }
+  }
+  countryNames = names;
+  return names;
+}
+
+/** Country name that fits the 20-character label field. Null when the code is not a country. */
+export function countryLabel(iso2: string | null | undefined): string | null {
+  const code = (iso2 ?? "").trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(code)) return null;
+  const name = countryDisplayName(code);
+  if (!name || name.toUpperCase() === code || name.length > 20) return null;
+  return name;
+}
+
+/** True when this label is a country name, so a newer country can replace it. */
+export function isCountryLabel(value: string | null | undefined): boolean {
+  const name = (value ?? "").trim().toLowerCase();
+  if (!name) return false;
+  return countryNameSet().has(name);
+}
+
 export function transactionTypeLabel(isRecurring: boolean, hasForeignCurrency: boolean): string {
   const parts: string[] = [];
   if (isRecurring) parts.push("Recurring");

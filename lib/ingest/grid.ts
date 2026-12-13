@@ -1,4 +1,5 @@
 import { coerceAmount } from "../ai-statement-parse";
+import { isPendingStatus } from "./interim";
 
 /**
  * Reads a spreadsheet or CSV export without a model.
@@ -28,6 +29,8 @@ export type ColumnMapping = {
   reference: number | null;
   foreignAmount: number | null;
   foreignCurrency: number | null;
+  /** Column saying whether a line has posted. Absent on layouts saved before it existed. */
+  status?: number | null;
   /** Single amount column only: positive numbers are money out. */
   positiveIsDebit: boolean;
   dateOrder: DateOrder;
@@ -43,6 +46,8 @@ export type ExtractedRow = {
   foreignCurrency: string | null;
   reference: string | null;
   balance: number | null;
+  /** The document marks this line as not posted yet. */
+  pending?: boolean;
 };
 
 /** How sure the sign of a single amount column is. */
@@ -70,6 +75,8 @@ export type GridRows = {
   dataRows: number;
   /** Rows with a date or an amount that could not be read as a transaction. */
   unreadable: number;
+  /** Rows the export marks as not posted yet. They are left out of `rows`. */
+  pending: number;
 };
 
 type Role =
@@ -85,6 +92,7 @@ type Role =
   | "currency"
   | "reference"
   | "type"
+  | "status"
   | "foreignAmount"
   | "foreignCurrency";
 
@@ -113,8 +121,9 @@ const ROLE_PATTERNS: [Role, RegExp][] = [
   ["amount", /^(transaction |billing |local |net |total |base )?(amount|amt|betrag|montant|importe|importo|bedrag|value)( [a-z]{3})?( in [a-z ]+)?$/],
   ["currency", /^(currency|ccy|curr|currency code|wahrung|devise|moneda)$/],
   ["type", /^(type|transaction type|dr cr|cr dr|debit credit|credit debit|indicator|d c)$/],
+  ["status", /^(status|transaction status|txn status|posting status|state|cleared|pending)$/],
   ["reference", /^(reference|ref|ref no|reference no|reference number|transaction id|txn id|trans id|transaction reference|cheque no|cheque number|check no|check number|fitid|id)$/],
-  ["descriptionExtra", /^(description 2|memo|note|notes|additional info|additional details|details 2|extended details|remarks|narrative 2)$/],
+  ["descriptionExtra", /^(description 2|memo|note|notes|additional info|additional details|details 2|extended details|remarks|remark|narrative 2|comment|comments|your comment|your comments|client reference|payment details|payment detail|message|purpose|transaction remarks)$/],
   ["description", /^(description|description 1|desc|details|transaction details|transaction description|narrative|narration|particulars|payee|merchant|merchant name|name|transaction|text|beschreibung|verwendungszweck|buchungstext|libelle|concepto|descripcion|descrizione|omschrijving)$/],
   ["dateAny", /\b(date|datum|fecha)\b/],
 ];
@@ -397,6 +406,7 @@ export function analyzeGrid(
     reference: firstIndex(roles, "reference"),
     foreignAmount: firstIndex(roles, "foreignAmount"),
     foreignCurrency: firstIndex(roles, "foreignCurrency"),
+    status: firstIndex(roles, "status"),
     positiveIsDebit,
     dateOrder,
   };
@@ -522,6 +532,8 @@ export function readGridRows(grid: string[][], mapping: ColumnMapping): GridRows
   const rows: ExtractedRow[] = [];
   let dataRows = 0;
   let unreadable = 0;
+  let pending = 0;
+  const statusCol = mapping.status ?? null;
 
   for (let r = mapping.headerRow + 1; r < grid.length; r++) {
     const row = grid[r]!;
@@ -533,8 +545,12 @@ export function readGridRows(grid: string[][], mapping: ColumnMapping): GridRows
     const description = mapping.description
       .map((c) => cell(row, c))
       .filter(Boolean)
-      .join(" ")
-      .replace(/\s+/g, " ")
+      .join("\n")
+      .replace(/\r\n/g, "\n")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/\n[ \t]+/g, "\n")
+      .replace(/[ \t]{2,}/g, " ")
+      .replace(/\n{3,}/g, "\n\n")
       .trim();
 
     let amount: number | null = null;
@@ -568,6 +584,11 @@ export function readGridRows(grid: string[][], mapping: ColumnMapping): GridRows
       continue;
     }
     if (amount === 0) continue;
+    /* Not posted yet: it comes back with its final date and amount. */
+    if (statusCol !== null && isPendingStatus(cell(row, statusCol))) {
+      pending++;
+      continue;
+    }
 
     const currencyCell = cell(row, mapping.currency).toUpperCase();
     const foreignCurrencyCell = cell(row, mapping.foreignCurrency).toUpperCase();
@@ -585,7 +606,7 @@ export function readGridRows(grid: string[][], mapping: ColumnMapping): GridRows
       balance: parseAmountCell(cell(row, mapping.balance)),
     });
   }
-  return { rows, dataRows, unreadable };
+  return { rows, dataRows, unreadable, pending };
 }
 
 /** Share of content rows that became transactions. 1 means every row was read. */
@@ -605,5 +626,6 @@ export function mappingFitsGrid(mapping: ColumnMapping, grid: string[][]): boole
   return [
     mapping.amount, mapping.debit, mapping.credit, mapping.type, mapping.currency,
     mapping.balance, mapping.reference, mapping.foreignAmount, mapping.foreignCurrency,
+    mapping.status ?? null,
   ].every(inRange);
 }

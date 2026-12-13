@@ -20,6 +20,8 @@ import {
   type AmountRangeFilter,
 } from "@/lib/analytics/amount-range";
 import type { AnalyticsStackBy } from "@/lib/analytics/workspace-filters";
+import { parseTaxonomyParam, type TaxonomyPick } from "@/lib/analytics/taxonomy-filter";
+import { taxonomyParts } from "@/lib/analytics/taxonomy-sql";
 
 const MAX_MONTHS = 72;
 const DEFAULT_MONTHS = 72;
@@ -37,6 +39,8 @@ const DISC_TYPE_LABEL_TO_KEY: Record<string, DiscretionaryType> = {
   discretionary: "discretionary",
 };
 
+const MONTH_KEY = /^\d{4}-\d{2}$/;
+
 export type InsightsFilterQuery = {
   granularity: "day" | "month";
   months: number;
@@ -45,6 +49,10 @@ export type InsightsFilterQuery = {
   stackBy: AnalyticsStackBy;
   soloCategory: string | null;
   excludeNames: string[];
+  /** Inclusive YYYY-MM. Both set means an exact month window, not a rolling count. */
+  monthFrom: string | null;
+  monthTo: string | null;
+  taxonomy: TaxonomyPick | null;
 };
 
 export function parseInsightsFilterQuery(
@@ -83,6 +91,13 @@ export function parseInsightsFilterQuery(
     .map((s) => s.trim())
     .filter((s) => s.length > 0 && s.length <= 128);
 
+  const fromRaw = (searchParams.get("monthFrom") ?? "").trim();
+  const toRaw = (searchParams.get("monthTo") ?? "").trim();
+  const monthSpan =
+    MONTH_KEY.test(fromRaw) && MONTH_KEY.test(toRaw) && fromRaw <= toRaw
+      ? { monthFrom: fromRaw, monthTo: toRaw }
+      : { monthFrom: null, monthTo: null };
+
   return {
     granularity,
     months,
@@ -91,6 +106,8 @@ export function parseInsightsFilterQuery(
     stackBy,
     soloCategory,
     excludeNames,
+    ...monthSpan,
+    taxonomy: parseTaxonomyParam(searchParams.get("tax")),
   };
 }
 
@@ -210,6 +227,22 @@ export async function resolveInsightsSpendWindow(
       .from(transactions)
       .where(baseWhere),
   );
+  if (filter.monthFrom && filter.monthTo) {
+    const startDate = `${filter.monthFrom}-01`;
+    const [ey, em] = filter.monthTo.split("-").map((s) => parseInt(s, 10));
+    const lastDay = new Date(Date.UTC(ey, em, 0)).getUTCDate();
+    const endDate = `${filter.monthTo}-${String(lastDay).padStart(2, "0")}`;
+    const [sy, sm] = filter.monthFrom.split("-").map((s) => parseInt(s, 10));
+    const covered = (ey - sy) * 12 + (em - sm) + 1;
+    return {
+      primaryCurrency,
+      startDate,
+      endDate,
+      dateRangeLabel: `${formatMonthYearLabel(startDate)} : ${formatMonthYearLabel(endDate)}`,
+      monthsCoveredHint: Math.max(1, covered),
+    };
+  }
+
   const rng = rangeRows[0];
   const anchor = rng?.maxY && rng?.maxM ? { year: rng.maxY, month: rng.maxM } : null;
   const windowKeys = genMonthKeys(filter.months, anchor);
@@ -284,8 +317,8 @@ export function insightsLegendFilterSql(
   return parts;
 }
 
-export function insightsAmountSql(filter: InsightsFilterQuery): SQL[] {
-  return amountRangeSqlParts(filter.amountRange);
+export function insightsAmountSql(userId: string, filter: InsightsFilterQuery): SQL[] {
+  return [...amountRangeSqlParts(filter.amountRange), ...taxonomyParts(userId, filter.taxonomy)];
 }
 
 /** Standard outflow scope used by Insights cards (matches chart). */

@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { hasOpenEscapeLayer } from "@/lib/use-escape-layer";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import {
@@ -12,6 +13,7 @@ import {
   FINTRK_TRANSACTIONS_CHANGED,
 } from "@/lib/notify-transactions-changed";
 import { formatPeriodRangeLabel } from "@/lib/month-date-range";
+import { peekCached } from "@/lib/data-cache/core";
 
 export type CategoryTransactionsFilter =
   | {
@@ -36,6 +38,35 @@ function filterKey(filter: CategoryTransactionsFilter): string {
   if (filter.mode === "merchant") return `merchant:${filter.name}${dates}`;
   if (filter.mode === "flow") return `flow:${filter.flow}${dates}`;
   return `category:${filter.level ?? "category"}:${filter.name}${dates}`;
+}
+
+/** The read this modal makes. Openers put it in `data-prefetch` so a hover warms it. */
+export function categoryTransactionsUrl(
+  filter: CategoryTransactionsFilter,
+  currency: string,
+  minAmount?: number,
+  maxAmount?: number,
+): string {
+  const params = new URLSearchParams({
+    scope: "spending-intelligence",
+  });
+  if (filter.mode === "flow") {
+    params.set("flow", filter.flow);
+    params.set("selection", "all");
+  } else if (filter.mode === "merchant") {
+    params.set("flow", "outflow");
+    params.set("merchant", filter.name);
+  } else {
+    params.set("flow", "outflow");
+    params.set("category", filter.name);
+    params.set("level", filter.level ?? "category");
+  }
+  if (currency) params.set("currency", currency);
+  if (filter.dateFrom) params.set("dateFrom", filter.dateFrom);
+  if (filter.dateTo) params.set("dateTo", filter.dateTo);
+  if (minAmount != null && minAmount > 0) params.set("minAmount", String(minAmount));
+  if (maxAmount != null) params.set("maxAmount", String(maxAmount));
+  return `/api/cashflow/category-transactions?${params}`;
 }
 
 function filterTitle(filter: CategoryTransactionsFilter): string {
@@ -98,13 +129,16 @@ export function CategoryTransactionsModal({
   const [loading, setLoading] = useState(true);
   const [userCategories, setUserCategories] = useState<UserCategory[]>([]);
   const [allLabels, setAllLabels] = useState<string[]>([]);
-  const [refreshTick, setRefreshTick] = useState(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const prev = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape") return;
+      if (hasOpenEscapeLayer()) return;
+      if (document.querySelector("[data-category-editor-floating], [data-label-editor-floating], [data-note-editor], [data-merchant-editor]")) return;
+      onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => {
@@ -128,44 +162,33 @@ export function CategoryTransactionsModal({
       .catch(() => {});
   }, []);
 
-  useEffect(() => {
-    const handler = () => setRefreshTick((t) => t + 1);
-    window.addEventListener(FINTRK_TRANSACTIONS_CHANGED, handler);
-    return () => window.removeEventListener(FINTRK_TRANSACTIONS_CHANGED, handler);
-  }, []);
-
-  const loadTransactions = useCallback(() => {
+  const loadTransactions = useCallback((mode: "replace" | "background") => {
+    abortRef.current?.abort();
     const ctrl = new AbortController();
-    setLoading(true);
-    const params = new URLSearchParams({
-      scope: "spending-intelligence",
-    });
-    if (filter.mode === "flow") {
-      params.set("flow", filter.flow);
-      params.set("selection", "all");
-    } else if (filter.mode === "merchant") {
-      params.set("flow", "outflow");
-      params.set("merchant", filter.name);
-    } else {
-      params.set("flow", "outflow");
-      params.set("category", filter.name);
-      params.set("level", filter.level ?? "category");
+    abortRef.current = ctrl;
+    if (mode === "replace") setLoading(true);
+    const url = categoryTransactionsUrl(filter, currency, minAmount, maxAmount);
+    const apply = (json: { data?: unknown; sumNet?: unknown; sumAbs?: unknown }) => {
+      setRows(Array.isArray(json.data) ? (json.data as CategoryTransaction[]) : []);
+      const rawSum = json.sumNet ?? json.sumAbs;
+      const serverSum = typeof rawSum === "number" ? rawSum : Number(rawSum);
+      setSumAbs(Number.isFinite(serverSum) ? serverSum : null);
+    };
+    // Open with the last copy of this view on screen; the request below replaces it.
+    const cached = mode === "replace" ? peekCached<{ data?: unknown; sumNet?: unknown; sumAbs?: unknown }>(url) : null;
+    if (cached) {
+      apply(cached.data);
+      setLoading(false);
     }
-    if (currency) params.set("currency", currency);
-    if (filter.dateFrom) params.set("dateFrom", filter.dateFrom);
-    if (filter.dateTo) params.set("dateTo", filter.dateTo);
-    if (minAmount != null && minAmount > 0) params.set("minAmount", String(minAmount));
-    if (maxAmount != null) params.set("maxAmount", String(maxAmount));
-    void fetch(`/api/cashflow/category-transactions?${params}`, { signal: ctrl.signal })
+    void fetch(url, { signal: ctrl.signal })
       .then((r) => r.json())
       .then((json) => {
         if (ctrl.signal.aborted) return;
-        setRows(Array.isArray(json.data) ? json.data : []);
-        const serverSum = typeof json.sumAbs === "number" ? json.sumAbs : Number(json.sumAbs);
-        setSumAbs(Number.isFinite(serverSum) ? serverSum : null);
+        apply(json);
       })
       .catch((err) => {
-        if ((err as Error).name !== "AbortError") {
+        if ((err as Error).name === "AbortError" || ctrl.signal.aborted) return;
+        if (mode === "replace") {
           setRows([]);
           setSumAbs(null);
         }
@@ -173,10 +196,18 @@ export function CategoryTransactionsModal({
       .finally(() => {
         if (!ctrl.signal.aborted) setLoading(false);
       });
-    return () => ctrl.abort();
   }, [filter, currency, minAmount, maxAmount]);
 
-  useEffect(() => loadTransactions(), [loadTransactions, refreshTick]);
+  useEffect(() => {
+    loadTransactions("replace");
+    return () => abortRef.current?.abort();
+  }, [loadTransactions]);
+
+  useEffect(() => {
+    const handler = () => loadTransactions("background");
+    window.addEventListener(FINTRK_TRANSACTIONS_CHANGED, handler);
+    return () => window.removeEventListener(FINTRK_TRANSACTIONS_CHANGED, handler);
+  }, [loadTransactions]);
 
   if (typeof document === "undefined") return null;
 

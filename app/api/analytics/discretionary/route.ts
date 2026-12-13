@@ -3,6 +3,7 @@ import { requireAppAuth } from "@/lib/auth-resilient";
 import { db, resilientQuery } from "@/lib/db";
 import { transactions, userCategories } from "@/lib/db/schema";
 import { eq, and, sql } from "drizzle-orm";
+import { netOutflowSumSql } from "@/lib/db/excluded-transactions";
 import { logServerError } from "@/lib/safe-error";
 import {
   categoryRollupLabelSql,
@@ -83,7 +84,7 @@ export async function GET(request: NextRequest) {
     const window = await resolveInsightsSpendWindow(userId, filter);
     const base = insightsBaseOutflowSql(userId, window.primaryCurrency);
     const legendParts = insightsLegendFilterSql(userId, filter);
-    const amountParts = insightsAmountSql(filter);
+    const amountParts = insightsAmountSql(userId, filter);
 
     const [leafRows, monthsRow] = await Promise.all([
       resilientQuery(() =>
@@ -91,7 +92,7 @@ export async function GET(request: NextRequest) {
           .select({
             name: userCategories.name,
             type: userCategories.subcategoryType,
-            total: sql<string>`SUM(ABS(CAST(${transactions.baseAmount} AS numeric)))`,
+            total: sql<string>`${netOutflowSumSql()}`,
             count: sql<number>`COUNT(*)::int`,
           })
           .from(transactions)

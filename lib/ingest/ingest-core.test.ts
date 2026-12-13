@@ -2,11 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { descriptorKey, leadToken, sameStatementLine } from "./descriptor";
+import { statementForeignCharge } from "./foreign";
+import { countryFromModel, decideTravelCountry, travelRowLabel } from "./travel-place";
+import { countryLabel } from "../transaction-flags";
 import { analyzeGrid, parseDateCell, readGridRows, readRate } from "./grid";
 import { reconcileLines, referenceIdentity, type LedgerLine } from "./reconcile";
 import { buildLearningModel, learnedFor, nearestKnownMerchants, type HistoryRow } from "./learning";
 import { promptCopy, proposePrompts, type ActionGroup } from "./patterns";
-import { buildDedupeSignature } from "../txn-dedupe";
+import { buildDedupeSignature, recoverPrefixedReference } from "../txn-dedupe";
 
 // ─── descriptor ──────────────────────────────────────────────────────────────
 
@@ -18,14 +21,125 @@ test("descriptor key ignores store numbers, rails and dates", () => {
   assert.notEqual(descriptorKey("GRAB RIDE"), descriptorKey("GRABFOOD ORDER"));
 });
 
+test("descriptor key keeps the payee that follows a giro reference", () => {
+  const sp = descriptorKey("Inward DR - GIRO COLL 8954467737 SP SERVICES LTD GIRO Collection 8954467737");
+  const aia = descriptorKey("Inward DR - GIRO COLL L545500609 AIA L545500609");
+  const aiaOlder = descriptorKey("Inward DR - GIRO OTHR L545500612 AIA SINGAPORE PTE LT L545500612");
+  assert.notEqual(sp, aia);
+  assert.equal(leadToken(aia), "aia");
+  assert.equal(leadToken(aiaOlder), "aia");
+  assert.ok(sp.startsWith("sp services"));
+  assert.equal(leadToken(sp), null);
+});
+
 test("same printed line survives spacing and clipped tails, not different ids", () => {
   assert.equal(sameStatementLine("NETFLIX.COM  LOS GATOS", "netflix.com los gatos"), true);
   assert.equal(sameStatementLine("AMAZON MKTPLACE PMTS AMZN.COM/BILL", "AMAZON MKTPLACE PMTS"), true);
   assert.equal(sameStatementLine("TRANSFER TO 123456", "TRANSFER TO 654321"), false);
   assert.equal(sameStatementLine("SHELL", "STARBUCKS"), false);
+  assert.equal(
+    sameStatementLine(
+      "PAYNOW-FAST OTHR 133828 door PIB2605150339231952 P D DOOR PTE LTD",
+      "PAYNOW-FAST 2605150339231952 PD DOOR PTE LTD OTHR 133828 door",
+    ),
+    true,
+  );
+  assert.equal(
+    sameStatementLine(
+      "PAYNOW-FAST PIB2605150339231952 P D DOOR PTE LTD",
+      "PAYNOW-FAST PIB2605159999999999 P D DOOR PTE LTD",
+    ),
+    false,
+  );
 });
 
 // ─── grid ────────────────────────────────────────────────────────────────────
+
+test("statement line keeps the original currency amount", () => {
+  assert.deepEqual(
+    statementForeignCharge("BKG*HOTEL AT BOOKING.C\nRef No.: 74143616187000087826682\nEUR 5,422.38", "SGD"),
+    { currency: "EUR", amount: 5422.38 },
+  );
+  assert.deepEqual(
+    statementForeignCharge("Misc DR-Debit Card THB 265.00 04 JUN 9690 3617655 WWW.GRAB.COM BANGKOK TH", "SGD"),
+    { currency: "THB", amount: 265 },
+  );
+  assert.equal(statementForeignCharge("BUS/MRT 916565814 SINGAPORE", "SGD"), null);
+  assert.equal(statementForeignCharge("STARHUB LTD 68255000", "SGD"), null);
+  assert.equal(statementForeignCharge("SGD 12.00", "SGD"), null);
+});
+
+test("travel country follows the currency or the place, never the booking office", () => {
+  const at = (description: string, foreign: string | null, current: string | null = "SG") =>
+    decideTravelCountry({
+      description,
+      merchantName: null,
+      foreignCurrency: foreign,
+      baseCurrency: "SGD",
+      currentCountry: current,
+      homeCountry: "SG",
+      isTravel: true,
+    });
+
+  assert.equal(at("SMOKY BBQ NEVSEHIR\nTRY 3,510.00", "TRY").countryIso, "TR");
+  assert.equal(at("BOOKING.COM AMSTERDAM\nRON 194.76", "RON").countryIso, "RO");
+  assert.equal(at("UberJP_EATS Amsterdam\nJPY 5,960.00", "JPY").countryIso, "JP");
+  assert.equal(at("KAUFLAND 5300 TURDA TURDA\nRON 1,219.77", "RON").countryIso, "RO");
+  assert.equal(
+    at("Misc DR-Debit Card SGD 1093.99 28 JUL 9892 Sixt Frangart IT", "SGD", "IT").countryIso,
+    "IT",
+  );
+  assert.equal(at("WWW.GRAB.COM BANGKOK TH\nTHB 265.00", "THB").countryIso, "TH");
+  assert.equal(at("BKG*HOTEL AT BOOKING.C\nEUR 5,422.38", "EUR").countryIso, null);
+  assert.deepEqual(at("TURKISH AIRL WWW.TURKISHAI\nEUR 629.20", "EUR", "TR"), {
+    apply: true,
+    countryIso: null,
+  });
+  assert.deepEqual(at("Sixt rent booking Pullach\nEUR 80.00", "EUR", "DE"), {
+    apply: true,
+    countryIso: null,
+  });
+  assert.equal(at("BUS/MRT 844525894 SINGAPORE", null, "SG").countryIso, "SG");
+  assert.equal(at("BUS/MRT 844525894", null, "SG").apply, false);
+  assert.equal(at("SENTOSA EXPRESS SINGAPORE", null, "SG").countryIso, "SG");
+  assert.equal(at("BUTLERS CHOCOLATE CAFE DUBLIN 2\nEUR 13.00", "EUR").countryIso, "IE");
+  assert.deepEqual(at("QATAR AIRWAYS DOHA\nEUR 1,582.48", "EUR"), { apply: true, countryIso: null });
+  assert.deepEqual(at("JETSTAR AIR WWW.JETSTAR.C\nAUD 100.00", "AUD"), { apply: true, countryIso: null });
+  assert.deepEqual(at("rentalcars.com London", null), { apply: true, countryIso: null });
+  assert.deepEqual(at("VIATOR LONDON", null), { apply: true, countryIso: null });
+  assert.deepEqual(at("SHOP.REALMADRID.COM MADRID\nEUR 74.00", "EUR"), { apply: true, countryIso: null });
+  assert.equal(at("Europcar Switzerland Kloten\nCHF 35.00", "CHF").countryIso, "CH");
+  assert.equal(at("Hotel at Booking.com Amsterdam\nQAR 261.26", "QAR").countryIso, "QA");
+  assert.equal(at("SMOKY BBQ NEVSEHIR\nTRY 3,510.00\nFRANGART IT", "TRY").countryIso, null);
+});
+
+test("a travel label is the country, unless the user already named it", () => {
+  const base = {
+    description: "HOTEL HEIDELBERG\nEUR 210.00",
+    merchantName: "hotel heidelberg",
+    foreignCurrency: "EUR",
+    baseCurrency: "SGD",
+    currentCountry: null,
+    homeCountry: "SG",
+    isTravel: true,
+  };
+  assert.equal(countryLabel("RO"), "Romania");
+  assert.equal(countryLabel("TR"), "Türkiye");
+  assert.equal(countryLabel("AE")?.length, 20);
+  assert.equal(countryFromModel(base, "DE"), "DE");
+  assert.equal(
+    countryFromModel({ ...base, description: "BOOKING.COM AMSTERDAM\nRON 194.76", foreignCurrency: "RON" }, "NL"),
+    "RO",
+  );
+  assert.equal(countryFromModel({ ...base, description: "QATAR AIRWAYS DOHA\nEUR 1,582.48" }, "QA"), null);
+  assert.equal(travelRowLabel({ isTravel: true, countryIso: "RO", label: null, labelLocked: false }), "Romania");
+  assert.equal(travelRowLabel({ isTravel: true, countryIso: "TR", label: "Romania", labelLocked: false }), "Türkiye");
+  assert.equal(travelRowLabel({ isTravel: true, countryIso: "TR", label: "Work", labelLocked: false }), "Work");
+  assert.equal(travelRowLabel({ isTravel: true, countryIso: "TR", label: null, labelLocked: true }), null);
+  assert.equal(travelRowLabel({ isTravel: false, countryIso: "TR", label: null, labelLocked: false }), null);
+  assert.equal(travelRowLabel({ isTravel: true, countryIso: null, label: "Romania", labelLocked: false }), null);
+  assert.equal(travelRowLabel({ isTravel: true, countryIso: null, label: "Work", labelLocked: false }), "Work");
+});
 
 test("grid: preamble rows, debit/credit columns, wrapped lines, totals", () => {
   const grid = [
@@ -142,6 +256,54 @@ test("reconcile: a strong bank reference is identity across descriptions", () =>
   assert.deepEqual(result.verdicts, ["duplicate", "new"]);
 });
 
+test("reconcile: a PayNow id matches with or without its letter prefix", () => {
+  const pib = "PIB2605150339231952";
+  const digits = "2605150339231952";
+  assert.equal(referenceIdentity(pib, -654), referenceIdentity(digits, -654));
+  assert.equal(
+    recoverPrefixedReference(digits, "PAYNOW-FAST PIB2605150339231952 PD DOOR PTE LTD"),
+    pib,
+  );
+
+  const fromPrefixed = reconcileLines({
+    incoming: [
+      {
+        postedDate: "2026-05-15",
+        amount: -654,
+        description: "PAYNOW-FAST PD DOOR PTE LTD OTHR 133828 door",
+        reference: digits,
+      },
+    ],
+    ledger: [],
+    knownReferenceKeys: new Set([referenceIdentity(pib, -654)]),
+  });
+  assert.deepEqual(fromPrefixed.verdicts, ["duplicate"]);
+
+  const fromDigits = reconcileLines({
+    incoming: [
+      {
+        postedDate: "2026-05-15",
+        amount: -654,
+        description: "PAYNOW-FAST PIB2605150339231952 P D DOOR PTE LTD",
+        reference: pib,
+      },
+    ],
+    ledger: [],
+    knownBareDigitKeys: new Set([referenceIdentity(digits, -654)]),
+  });
+  assert.deepEqual(fromDigits.verdicts, ["duplicate"]);
+
+  const twoCards = reconcileLines({
+    incoming: [
+      { postedDate: "2026-05-15", amount: -12, description: "STARBUCKS RAFFLES", reference: "4111111111111111" },
+      { postedDate: "2026-05-15", amount: -12, description: "STARBUCKS ORCHARD", reference: "4111111111111111" },
+    ],
+    ledger: [],
+    knownBareDigitKeys: new Set([referenceIdentity("4111111111111111", -12)]),
+  });
+  assert.deepEqual(twoCards.verdicts, ["new", "new"]);
+});
+
 // ─── learning ────────────────────────────────────────────────────────────────
 
 function history(over: Partial<HistoryRow> & { rawDescription: string }): HistoryRow {
@@ -219,6 +381,78 @@ test("learning: a known brand with a new tail is recognised, a split brand is no
   const unknown = learnedFor(model, { description: "BRAND NEW PLACE", amount: -6 });
   assert.equal(unknown.categoryId, null);
   assert.equal(unknown.basis, null);
+});
+
+test("learning: giro history cannot rename a different payee", () => {
+  const spLine = "Inward DR - GIRO COLL 8954467737 SP SERVICES LTD GIRO Collection 8954467737";
+  const aiaLine = "Inward DR - GIRO COLL L545500609 AIA L545500609";
+  const rows = [
+    ...Array.from({ length: 6 }, () =>
+      history({
+        rawDescription: spLine,
+        merchantName: "sp services ltd",
+        categoryId: 3,
+        categorySource: "learned",
+      }),
+    ),
+    history({ rawDescription: aiaLine, merchantName: "sp services ltd", categoryId: 3, categorySource: "learned" }),
+    history({
+      rawDescription: "Inward DR - GIRO OTHR L545500612 AIA SINGAPORE PTE LT L545500612",
+      merchantName: "aia singapore pte lt",
+      categoryId: 8,
+      categorySource: "user",
+    }),
+    history({
+      rawDescription: "Inward DR - GIRO OTHR L545500609 AIA SINGAPORE PTE LT L545500609",
+      merchantName: "aia singapore pte lt",
+      categoryId: 8,
+      categorySource: "user",
+    }),
+    history({
+      rawDescription: "Inward DR - GIRO OTHR L545500609 AIA SINGAPORE PTE LT L545500609",
+      merchantName: "aia singapore pte lt",
+      categoryId: 8,
+      categorySource: "user",
+      postedDate: "2025-07-22",
+    }),
+  ];
+  const model = buildLearningModel(rows, NOW);
+  const aia = learnedFor(model, { description: aiaLine, amount: -1809.7 });
+  assert.equal(aia.merchantName, "aia singapore pte lt");
+  assert.equal(aia.categoryId, 8);
+  const utilities = learnedFor(model, { description: spLine, amount: -540 });
+  assert.equal(utilities.merchantName, "sp services ltd");
+  assert.equal(utilities.categoryId, 3);
+});
+
+test("learning: a legacy wrong name cannot outvote the payee's own history", () => {
+  const aiaLine = "Inward DR - GIRO COLL L545500609 AIA L545500609";
+  const rows = [
+    ...Array.from({ length: 3 }, () =>
+      history({ rawDescription: aiaLine, merchantName: "sp services ltd", categoryId: 3, categorySource: null }),
+    ),
+    ...Array.from({ length: 3 }, () =>
+      history({
+        rawDescription: "Inward DR - GIRO OTHR L545500609 AIA SINGAPORE PTE LT L545500609",
+        merchantName: "aia singapore pte lt",
+        categoryId: 8,
+        categorySource: null,
+      }),
+    ),
+  ];
+  const learned = learnedFor(buildLearningModel(rows, NOW), { description: aiaLine, amount: -1809.7 });
+  assert.equal(learned.merchantName, "aia singapore pte lt");
+  assert.equal(learned.categoryId, 8);
+});
+
+test("learning: a shortening still applies to the same line", () => {
+  const rows = [
+    history({ rawDescription: "AMZN MKTP SG*111", merchantName: "amazon", categoryId: 12, categorySource: "ai" }),
+    history({ rawDescription: "AMZN MKTP SG*222", merchantName: "amazon", categoryId: 12, categorySource: "ai" }),
+  ];
+  const learned = learnedFor(buildLearningModel(rows, NOW), { description: "AMZN MKTP SG*333", amount: -20 });
+  assert.equal(learned.merchantName, "amazon");
+  assert.equal(learned.categoryId, 12);
 });
 
 test("learning: refunds do not inherit a shaky purchase category blindly", () => {

@@ -49,6 +49,24 @@ export function formatCurrencyInteger(
   }
 }
 
+/** Original charge as `EUR 5,422.38`. The code is printed so the amount cannot be clipped into another symbol. */
+export function formatForeignCharge(amount: number | string, currency: string): string {
+  const num = typeof amount === "string" ? parseFloat(amount) : amount;
+  const code = currency.toUpperCase();
+  if (isNaN(num)) return code;
+  const abs = Math.abs(num);
+  const dp = decimalPlaces(code);
+  try {
+    const formatted = new Intl.NumberFormat("en-US", {
+      minimumFractionDigits: dp,
+      maximumFractionDigits: dp,
+    }).format(abs);
+    return `${code} ${formatted}`;
+  } catch {
+    return `${code} ${abs.toFixed(dp)}`;
+  }
+}
+
 export function formatAmount(amount: number | string, currency: string): string {
   const num = typeof amount === "string" ? parseFloat(amount) : amount;
   if (isNaN(num)) return "—";

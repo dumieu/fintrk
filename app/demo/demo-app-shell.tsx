@@ -47,6 +47,7 @@ import {
   DashboardRibbonProvider,
   useDashboardRibbonValue,
 } from "@/components/dashboard-ribbon-context";
+import { WarningNotice } from "@/components/warning-notice";
 
 const ACCENT = "#0BC18D";
 
@@ -288,6 +289,7 @@ export function DemoAppShell({ children }: { children: ReactNode }) {
         <div className="flex min-h-0 flex-1 flex-col overflow-x-clip overflow-y-auto">
           {children}
         </div>
+        <WarningNotice />
       </div>
     </DashboardRibbonProvider>
   );

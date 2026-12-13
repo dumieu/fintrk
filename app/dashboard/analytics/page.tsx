@@ -1,10 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { motion } from "framer-motion";
+import { readSpendFilters, writeSpendFilters } from "@/lib/device-memory";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { MerchantsAnalyticsList } from "@/components/merchants-analytics-list";
-import { MonthlyStackedSpend } from "@/components/monthly-stacked-spend";
+import { SpendIntelligence } from "@/components/spend-intelligence/spend-intelligence";
 import { DiscretionaryBreakdown } from "@/components/discretionary-breakdown";
 import { InsightsCategoryBreakdown } from "@/components/insights-category-breakdown";
 import {
@@ -28,7 +28,6 @@ import {
   DEFAULT_ANALYTICS_CHART_FILTERS,
   type AnalyticsChartFilters,
 } from "@/lib/analytics/workspace-filters";
-import { FINTRK_BOTTOM_PANEL_RAIL_H_PX } from "@/lib/workspace-panels/layout";
 import { cn } from "@/lib/utils";
 import { useAppHref } from "@/lib/app-base-path";
 import { WorkspacePanelShell } from "@/components/workspace-panels/workspace-panel-shell";
@@ -37,6 +36,7 @@ export default function AnalyticsPage() {
   const uploadHref = useAppHref("/upload");
   const [hasData, setHasData] = useState<boolean | null>(null);
   const [merchantFilter, setMerchantFilter] = useState("");
+  const [merchantReady, setMerchantReady] = useState(false);
   const [merchantDateRange, setMerchantDateRange] = useState<string | null>(null);
   const [chartFilters, setChartFilters] = useState<AnalyticsChartFilters>(
     DEFAULT_ANALYTICS_CHART_FILTERS,
@@ -45,6 +45,16 @@ export default function AnalyticsPage() {
   const onChartFiltersChange = useCallback((next: AnalyticsChartFilters) => {
     setChartFilters((prev) => (analyticsChartFiltersEqual(prev, next) ? prev : next));
   }, []);
+
+  useEffect(() => {
+    setMerchantFilter(readSpendFilters().merchantQuery);
+    setMerchantReady(true);
+  }, []);
+
+  useEffect(() => {
+    if (!merchantReady) return;
+    writeSpendFilters({ merchantQuery: merchantFilter });
+  }, [merchantFilter, merchantReady]);
 
   useEffect(() => {
     fetch("/api/analytics/category-breakdown")
@@ -130,8 +140,6 @@ export default function AnalyticsPage() {
     return (
       <WorkspacePanelShell
         leftLabel="Insights"
-        rightLabel="Details"
-        bottomLabel="Notes"
         centerMode="fill"
       >
         <div className="flex h-full min-h-0 flex-col items-center justify-center bg-app-canvas px-4">
@@ -149,26 +157,19 @@ export default function AnalyticsPage() {
   return (
     <WorkspacePanelShell
       leftLabel="Insights"
-      rightLabel="Details"
-      bottomLabel="Notes"
       leftContent={insightsStack}
       centerMode="fill"
     >
       <div className="flex h-full min-h-0 justify-center overflow-hidden bg-app-canvas">
-        <div
-          className="app-container flex h-full min-h-0 flex-col overflow-hidden pt-3"
-          style={{
-            paddingBottom: `calc(0.75rem + ${FINTRK_BOTTOM_PANEL_RAIL_H_PX}px)`,
-          }}
-        >
-          <motion.div
-            className="flex min-h-0 flex-1 flex-col"
-            initial={{ opacity: 0, y: 12 }}
-            animate={{ opacity: 1, y: 0 }}
-            transition={{ delay: 0.05 }}
-          >
-            <MonthlyStackedSpend months={72} fill onFiltersChange={onChartFiltersChange} />
-          </motion.div>
+        <div className="app-container flex h-full min-h-0 flex-col overflow-hidden py-3">
+          <div className="flex min-h-0 flex-1 flex-col">
+            <SpendIntelligence
+              months={72}
+              onFiltersChange={onChartFiltersChange}
+              extraFiltersDirty={merchantFilter.trim().length > 0}
+              onFiltersReset={() => setMerchantFilter("")}
+            />
+          </div>
         </div>
       </div>
     </WorkspacePanelShell>

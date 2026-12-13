@@ -1,20 +1,26 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useState, useCallback, useRef, useMemo } from "react";
+import { memo, useEffect, useState, useCallback, useRef, useMemo, type CSSProperties, type MouseEvent } from "react";
 import { motion } from "framer-motion";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import {
   Search,
   ArrowUpDown,
   Upload,
   ArrowLeftRight,
-  Trash2,
   Loader2,
   ChevronDown,
+  ChevronsDownUp,
+  ChevronsUpDown,
   SlidersHorizontal,
   AlertTriangle,
-  Copy,
+  CalendarDays,
+  CalendarRange,
+  Shapes,
+  Store,
+  Rows3,
+  X,
 } from "lucide-react";
 import Link from "next/link";
 import { cn } from "@/lib/utils";
@@ -31,14 +37,35 @@ import {
   SubcategoryTypeSlicer,
   type CategorySlicerOption,
 } from "@/components/category-slicer";
+import { ResetFiltersButton } from "@/components/reset-filters-button";
 import { TimeSlicer } from "@/components/time-slicer";
 import { TransactionPeriodFilter } from "@/components/transaction-period-filter";
 import { detectTimePreset, rollingRange, type TimePresetId } from "@/lib/time-range-presets";
 import {
   dispatchTransactionsChanged,
+  FINTRK_SHOW_WARNINGS,
   FINTRK_TRANSACTIONS_CHANGED,
 } from "@/lib/notify-transactions-changed";
-import { transactionMatchesMerchantKey } from "@/lib/transaction-merchant-key";
+import { transactionMatchesMerchantKey, transactionMerchantKey } from "@/lib/transaction-merchant-key";
+import { BulkActionBar } from "@/components/transactions/bulk-action-bar";
+import { RowFilterMenu, type RowFilterKind, type RowFilterScope } from "@/components/transactions/row-filter-menu";
+import { TransactionGroupHeader } from "@/components/transactions/transaction-group-header";
+import {
+  TransactionsPulse,
+  type CategoryBreakdownRow,
+  type PulseTotals,
+} from "@/components/transactions/transactions-pulse";
+import { amountScaleFor, buildGroups, categoryKey, rangeBetween, type GroupMode } from "@/lib/transactions/grouping";
+import { monthKeyToDateRange, yearKeyToDateRange } from "@/lib/month-date-range";
+import { formatCurrency, formatCurrencyInteger } from "@/lib/format";
+import {
+  applyCategoryChangeToRows,
+  FINTRK_CATEGORIES_CHANGED,
+  useUserCategories,
+  type CategoriesChangedDetail,
+} from "@/lib/user-categories-store";
+import { hasOpenEscapeLayer } from "@/lib/use-escape-layer";
+import { FINTRK_DATA_REFRESHED, peekCached } from "@/lib/data-cache/core";
 
 interface Transaction extends TransactionRowData {}
 
@@ -48,10 +75,10 @@ interface Filters {
   dateTo: string;
   isRecurring: string;
   warningOnly: boolean;
-  doubleChargeSuspects: boolean;
-  doubleChargeMerchant: string;
   accountId: string;
   categoryId: string;
+  /** Top-level category focus (the category and all its subcategories); empty = all. */
+  categoryGroupId: string;
   /** Mind-map parent flow filter; empty = all. */
   flowTheme: string;
   /** Expense type (subcategory); empty = all. */
@@ -61,6 +88,10 @@ interface Filters {
   amountMin: number;
   amountMax: number;
   countryIso: string;
+  /** Exact merchant key. Empty means no merchant filter. */
+  merchant: string;
+  /** Exact label. Empty means no label filter. */
+  label: string;
   sortBy: string;
   sortDir: string;
 }
@@ -68,8 +99,143 @@ interface Filters {
 const AMOUNT_RANGE_MIN = -50_000;
 const AMOUNT_RANGE_MAX = 50_000;
 const AMOUNT_STEP = 50;
+
+const DEFAULT_TXN_FILTERS: Filters = {
+  search: "",
+  dateFrom: "",
+  dateTo: "",
+  isRecurring: "",
+  warningOnly: false,
+  accountId: "",
+  categoryId: "",
+  categoryGroupId: "",
+  flowTheme: "",
+  subcategoryType: "",
+  accountKind: "",
+  accountNumber: "",
+  amountMin: AMOUNT_RANGE_MIN,
+  amountMax: AMOUNT_RANGE_MAX,
+  countryIso: "",
+  merchant: "",
+  label: "",
+  sortBy: "posted_date",
+  sortDir: "desc",
+};
+
+function txnFiltersDirty(f: Filters): boolean {
+  const d = DEFAULT_TXN_FILTERS;
+  return (
+    f.search !== d.search ||
+    f.dateFrom !== d.dateFrom ||
+    f.dateTo !== d.dateTo ||
+    f.isRecurring !== d.isRecurring ||
+    f.warningOnly !== d.warningOnly ||
+    f.accountId !== d.accountId ||
+    f.categoryId !== d.categoryId ||
+    f.categoryGroupId !== d.categoryGroupId ||
+    f.flowTheme !== d.flowTheme ||
+    f.subcategoryType !== d.subcategoryType ||
+    f.accountKind !== d.accountKind ||
+    f.accountNumber !== d.accountNumber ||
+    f.amountMin !== d.amountMin ||
+    f.amountMax !== d.amountMax ||
+    f.countryIso !== d.countryIso ||
+    f.merchant !== d.merchant ||
+    f.label !== d.label ||
+    f.sortBy !== d.sortBy ||
+    f.sortDir !== d.sortDir
+  );
+}
 /** Page size for API + infinite scroll (under API max of 100). */
-const TRANSACTION_PAGE_SIZE = 40;
+const TRANSACTION_PAGE_SIZE = 50;
+
+const GROUP_MODE_KEY = "fintrk:txn-group-mode";
+
+const GROUP_OPTIONS: { id: GroupMode; label: string; Icon: typeof CalendarDays; title: string }[] = [
+  { id: "day", label: "Day", Icon: CalendarDays, title: "Group by day" },
+  { id: "month", label: "Month", Icon: CalendarRange, title: "Group by month" },
+  { id: "category", label: "Category", Icon: Shapes, title: "Group by category, then subcategory" },
+  { id: "merchant", label: "Merchant", Icon: Store, title: "Group by merchant" },
+  { id: "none", label: "List", Icon: Rows3, title: "Plain list, no groups" },
+];
+
+function isGroupMode(value: unknown): value is GroupMode {
+  return GROUP_OPTIONS.some((o) => o.id === value);
+}
+
+/** Totals for the currency that carries the most money in the current filter. */
+function pickTotals(rows: unknown): PulseTotals | null {
+  if (!Array.isArray(rows)) return null;
+  let best: PulseTotals | null = null;
+  for (const raw of rows) {
+    const row = raw as { currency?: string; creditSum?: string; debitSum?: string };
+    const out = Math.abs(parseFloat(row.creditSum ?? "0")) || 0;
+    const income = Math.abs(parseFloat(row.debitSum ?? "0")) || 0;
+    if (!row.currency) continue;
+    if (!best || out + income > best.out + best.in) best = { out, in: income, currency: row.currency };
+  }
+  return best;
+}
+
+interface CategorySummary {
+  key: string;
+  /** Top-level category id, 0 for uncategorized. */
+  id: number;
+  name: string | null;
+  out: number;
+  in: number;
+  count: number;
+  /** False when every row is a card payment, which no total counts. */
+  counted: boolean;
+  subs: { id: number | null; name: string | null; out: number; in: number; count: number; counted: boolean }[];
+}
+
+type RowHandlers = Pick<
+  Parameters<typeof TransactionTableRow>[0],
+  "onSavedMerchantName" | "onSavedLabel" | "onSavedCategory" | "onSavedNote" | "onIgnored"
+>;
+
+/** One table row. Memoized so an edit or a selection redraws only the rows it touches. */
+const TxnRow = memo(function TxnRow({
+  txn,
+  rowIndex,
+  selected,
+  amountScale,
+  userCategories,
+  allLabels,
+  onSelect,
+  onWarning,
+  onContextMenu,
+  ...handlers
+}: {
+  txn: Transaction;
+  rowIndex: number;
+  selected: boolean;
+  amountScale: number;
+  userCategories: TransactionTableUserCategory[];
+  allLabels: string[];
+  onSelect: (id: string, shiftKey: boolean) => void;
+  onWarning: (id: string, next: boolean) => void;
+  onContextMenu?: (event: MouseEvent<HTMLElement>) => void;
+} & RowHandlers) {
+  const { id, warningFlag } = txn;
+  const onToggleSelect = useCallback((shiftKey: boolean) => onSelect(id, shiftKey), [onSelect, id]);
+  const onToggleWarning = useCallback(() => onWarning(id, !warningFlag), [onWarning, id, warningFlag]);
+  return (
+    <TransactionTableRow
+      txn={txn}
+      rowIndex={rowIndex}
+      userCategories={userCategories}
+      allLabels={allLabels}
+      selected={selected}
+      amountScale={amountScale}
+      onToggleSelect={onToggleSelect}
+      onToggleWarning={onToggleWarning}
+      onContextMenu={onContextMenu}
+      {...handlers}
+    />
+  );
+});
 
 /** Keeps first occurrence; avoids duplicate keys when API pages overlap on sort ties. */
 function dedupeTransactionsById(rows: Transaction[]): Transaction[] {
@@ -87,19 +253,42 @@ function warningMerchantKey(value: string | null): string {
   return value?.trim().toLowerCase() ?? "";
 }
 
-function buildTransactionQueryParams(f: Filters, page: number): URLSearchParams {
+function categoryChip(categories: { id: number; name: string; subcategories: { id: number; name: string }[] }[], id: string): { label: string; value: string } {
+  const numeric = Number(id);
+  for (const category of categories) {
+    if (category.id === numeric) return { label: "Category", value: category.name };
+    const sub = category.subcategories.find((item) => item.id === numeric);
+    if (sub) return { label: "Subcategory", value: sub.name };
+  }
+  return { label: "Category", value: "Selected" };
+}
+
+function FilterChip({ label, value, onClear }: { label: string; value: string; onClear: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onClear}
+      className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-[#0BC18D]/35 bg-[#0BC18D]/10 py-1 pl-2.5 pr-1.5 text-[11px] text-foreground transition-colors hover:bg-[#0BC18D]/16"
+      title="Remove this filter"
+    >
+      <span className="shrink-0 font-semibold uppercase tracking-[0.08em] text-[#0BC18D]">{label}</span>
+      <span className="min-w-0 truncate">{value}</span>
+      <X className="h-3 w-3 shrink-0 text-muted-foreground" />
+    </button>
+  );
+}
+
+function buildTransactionQueryParams(f: Filters, page: number, listGroupId?: number): URLSearchParams {
   const params = new URLSearchParams();
+  if (listGroupId !== undefined) params.set("listGroupId", String(listGroupId));
   if (f.search) params.set("search", f.search);
   if (f.dateFrom) params.set("dateFrom", f.dateFrom);
   if (f.dateTo) params.set("dateTo", f.dateTo);
   if (f.isRecurring) params.set("isRecurring", f.isRecurring);
   if (f.warningOnly) params.set("warningOnly", "true");
-  if (f.doubleChargeSuspects) {
-    params.set("doubleChargeSuspects", "true");
-    if (f.doubleChargeMerchant) params.set("doubleChargeMerchant", f.doubleChargeMerchant);
-  }
   if (f.accountId) params.set("accountId", f.accountId);
   if (f.categoryId) params.set("categoryId", f.categoryId);
+  if (f.categoryGroupId) params.set("categoryGroupId", f.categoryGroupId);
   if (f.flowTheme) params.set("flowTheme", f.flowTheme);
   if (f.subcategoryType) params.set("subcategoryType", f.subcategoryType);
   if (f.accountKind) params.set("accountKind", f.accountKind);
@@ -107,66 +296,13 @@ function buildTransactionQueryParams(f: Filters, page: number): URLSearchParams 
   if (f.amountMin > AMOUNT_RANGE_MIN) params.set("amountMin", f.amountMin.toString());
   if (f.amountMax < AMOUNT_RANGE_MAX) params.set("amountMax", f.amountMax.toString());
   if (f.countryIso) params.set("countryIso", f.countryIso);
+  if (f.merchant) params.set("merchant", f.merchant);
+  if (f.label) params.set("label", f.label);
   params.set("sortBy", f.sortBy);
   params.set("sortDir", f.sortDir);
   params.set("page", String(page));
   params.set("limit", String(TRANSACTION_PAGE_SIZE));
   return params;
-}
-
-interface DoubleChargeMerchantOption {
-  key: string;
-  label: string;
-  count: number;
-}
-
-function DoubleChargeMerchantSlicer({
-  merchants,
-  selectedKey,
-  onSelect,
-}: {
-  merchants: DoubleChargeMerchantOption[];
-  selectedKey: string;
-  onSelect: (key: string) => void;
-}) {
-  if (merchants.length === 0) return null;
-
-  return (
-    <div className="mb-3 min-w-0 shrink-0 rounded-xl border border-[#FF6F69]/25 bg-[#FF6F69]/[0.04] px-3 py-2.5 sm:px-4">
-      <p className="mb-2 text-[10px] font-semibold uppercase tracking-[0.14em] text-[#FF6F69]/80">
-        Suspected merchants
-      </p>
-      <div className="flex min-w-0 gap-2 overflow-x-auto pb-0.5 [scrollbar-gutter:stable]">
-        {merchants.map((m) => {
-          const active = selectedKey === m.key;
-          return (
-            <button
-              key={m.key}
-              type="button"
-              onClick={() => onSelect(active ? "" : m.key)}
-              aria-pressed={active}
-              className={cn(
-                "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-all",
-                active
-                  ? "border-[#FF6F69]/75 bg-[#FF6F69]/18 text-white shadow-[0_0_20px_-8px_rgba(255,111,105,0.55)] ring-1 ring-[#FF6F69]/35"
-                  : "border-chart-border bg-black/25 text-foreground hover:border-[#FF6F69]/40 hover:bg-[#FF6F69]/10",
-              )}
-            >
-              <span className="max-w-[12rem] truncate">{m.label}</span>
-              <span
-                className={cn(
-                  "rounded-full px-1.5 py-0.5 text-[10px] tabular-nums",
-                  active ? "bg-[#FF6F69]/25 text-white" : "bg-white/10 text-muted-foreground",
-                )}
-              >
-                {m.count}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
 }
 
 function formatCompact(n: number): string {
@@ -214,8 +350,8 @@ function AmountRangeSlider({
         )}
       </div>
 
-      {/* Track — this is the only element contributing to the box height for flex alignment */}
-      <div className="relative flex h-6 items-center">
+      {/* Track fills the same 40px row as Search, Period, and Filters. */}
+      <div className="relative flex h-10 items-center">
         <div
           ref={trackRef}
           className="absolute inset-x-0 top-1/2 h-[5px] -translate-y-1/2 rounded-full"
@@ -306,49 +442,49 @@ export default function TransactionsPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
   const [filtersSheetOpen, setFiltersSheetOpen] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
-  const [watchlistDialog, setWatchlistDialog] = useState<
-    | { step: "idle" }
-    | { step: "review"; merchantKey: string; displayName: string }
-    | { step: "confirm_remove"; merchantKey: string; displayName: string }
-  >({ step: "idle" });
-  const [watchlistRemoving, setWatchlistRemoving] = useState(false);
-  const [watchlistError, setWatchlistError] = useState<string | null>(null);
-  const [doubleChargeSuspectMerchants, setDoubleChargeSuspectMerchants] = useState<
-    DoubleChargeMerchantOption[]
-  >([]);
   const [listRefreshKey, setListRefreshKey] = useState(0);
   const [deleteInProgress, setDeleteInProgress] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
-  const [filters, setFilters] = useState<Filters>({
-    search: "",
-    dateFrom: "",
-    dateTo: "",
-    isRecurring: "",
-    warningOnly: false,
-    doubleChargeSuspects: false,
-    doubleChargeMerchant: "",
-    accountId: "",
-    categoryId: "",
-    flowTheme: "",
-    subcategoryType: "",
-    accountKind: "",
-    accountNumber: "",
-    amountMin: AMOUNT_RANGE_MIN,
-    amountMax: AMOUNT_RANGE_MAX,
-    countryIso: "",
-    sortBy: "posted_date",
-    sortDir: "desc",
-  });
+  const [filters, setFilters] = useState<Filters>({ ...DEFAULT_TXN_FILTERS });
+  const [rowMenu, setRowMenu] = useState<{ x: number; y: number; txn: Transaction } | null>(null);
+  useEffect(() => {
+    const openWarnings = () => setFilters((f) => (f.warningOnly ? f : { ...f, warningOnly: true }));
+    if (new URLSearchParams(window.location.search).get("warnings") === "1") openWarnings();
+    window.addEventListener(FINTRK_SHOW_WARNINGS, openWarnings);
+    return () => window.removeEventListener(FINTRK_SHOW_WARNINGS, openWarnings);
+  }, []);
   const loadMoreGuardRef = useRef(false);
   const scrollSentinelRef = useRef<HTMLDivElement | null>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
-  const txnsLengthRef = useRef(0);
-  txnsLengthRef.current = txns.length;
+  const txnsRef = useRef<Transaction[]>([]);
+  const filtersRef = useRef(filters);
+  const selectedIdsRef = useRef(selectedIds);
+  /** Row ids in the order they are shown, for shift-click ranges. */
+  const visibleIdsRef = useRef<string[]>([]);
+  const lastSelectedRef = useRef<string | null>(null);
+  const lastRowIdRef = useRef<string | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const [totals, setTotals] = useState<PulseTotals | null>(null);
+  const [breakdown, setBreakdown] = useState<CategoryBreakdownRow[]>([]);
+  const [groupMode, setGroupMode] = useState<GroupMode>("day");
+  /** Groups whose open/closed state differs from the "collapse all" default. */
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  const [collapseAll, setCollapseAll] = useState(false);
+  /** Category overview: the one category whose rows are listed (0 = uncategorized). */
+  const [openGroup, setOpenGroup] = useState<number | null>(null);
+  /** Rows in the listed set (one category in the overview, else the whole filter). */
+  const [listTotal, setListTotal] = useState(0);
+  const listGroupIdRef = useRef<number | undefined>(undefined);
+  const { categories: userCats, palette } = useUserCategories();
+  useEffect(() => {
+    txnsRef.current = txns;
+    filtersRef.current = filters;
+    selectedIdsRef.current = selectedIds;
+  });
   /** Bumps when filters/sort change so in-flight load-more responses are ignored. */
   const listVersionRef = useRef(0);
   const [categoryOptions, setCategoryOptions] = useState<CategorySlicerOption[]>([]);
   const [periodMonths, setPeriodMonths] = useState<string[]>([]);
-  const [userCats, setUserCats] = useState<TransactionTableUserCategory[]>([]);
   const [distinctLabels, setDistinctLabels] = useState<string[]>([]);
 
   const loadDistinctLabels = useCallback(() => {
@@ -400,12 +536,6 @@ export default function TransactionsPage() {
         if (Array.isArray(d.months)) setPeriodMonths(d.months);
       })
       .catch(() => {});
-    fetch("/api/user-categories")
-      .then((r) => r.json())
-      .then((d) => {
-        if (Array.isArray(d.categories)) setUserCats(d.categories);
-      })
-      .catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -425,6 +555,7 @@ export default function TransactionsPage() {
   /** Drop category filter if missing, or if it does not match the selected parent flow. */
   useEffect(() => {
     if (!filters.categoryId) return;
+    if (categoryOptions.length === 0) return;
     const opt = categoryOptions.find((o) => o.value === filters.categoryId);
     if (!opt) {
       setFilters((f) => ({ ...f, categoryId: "" }));
@@ -441,31 +572,54 @@ export default function TransactionsPage() {
     filters.search,
     filters.accountId,
     filters.categoryId,
+    filters.categoryGroupId,
     filters.flowTheme,
     filters.subcategoryType,
     filters.dateFrom,
     filters.dateTo,
     filters.isRecurring,
     filters.warningOnly,
-    filters.doubleChargeSuspects,
-    filters.doubleChargeMerchant,
     filters.accountKind,
     filters.accountNumber,
     filters.amountMin,
     filters.amountMax,
     filters.countryIso,
+    filters.merchant,
+    filters.label,
     filters.sortBy,
     filters.sortDir,
   ]);
 
-  const toggleSelect = useCallback((id: string) => {
+  /** Click toggles one row. Shift-click extends from the last row touched. */
+  const handleSelect = useCallback((id: string, shiftKey: boolean) => {
+    const anchor = lastSelectedRef.current;
+    lastSelectedRef.current = id;
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
+      if (shiftKey && anchor && anchor !== id) {
+        const select = !prev.has(id);
+        for (const rowId of rangeBetween(visibleIdsRef.current, anchor, id)) {
+          if (select) next.add(rowId);
+          else next.delete(rowId);
+        }
+      } else if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
   }, []);
+
+  const selectMany = useCallback((ids: string[], select: boolean) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (select) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const clearSelection = useCallback(() => setSelectedIds(new Set()), []);
 
   const saveTransactionNote = useCallback((id: string, note: string | null, scope: "this" | "merchant", mName: string | null) => {
     if (scope === "merchant" && mName) {
@@ -565,6 +719,7 @@ export default function TransactionsPage() {
   }, []);
 
   const toggleWarningFlag = useCallback(async (id: string, nextWarningFlag: boolean) => {
+    const txns = txnsRef.current;
     const target = txns.find((t) => t.id === id);
     const targetMerchantKey = warningMerchantKey(target?.merchantName ?? null);
     const matchesTarget = (txn: Transaction) =>
@@ -584,16 +739,127 @@ export default function TransactionsPage() {
         setTxns((prev) => prev.map((t) => (matchesTarget(t) ? { ...t, warningFlag: !nextWarningFlag } : t)));
         return;
       }
-      if (filters.warningOnly && !nextWarningFlag) {
+      if (filtersRef.current.warningOnly && !nextWarningFlag) {
         const visibleRemovedCount = txns.filter(matchesTarget).length;
         setTxns((prev) => prev.filter((t) => !matchesTarget(t)));
         setTotal((prev) => Math.max(0, prev - visibleRemovedCount));
+        setListTotal((prev) => Math.max(0, prev - visibleRemovedCount));
       }
-      dispatchTransactionsChanged();
+      dispatchTransactionsChanged({ quietWarnings: true });
     } catch {
       setTxns((prev) => prev.map((t) => (matchesTarget(t) ? { ...t, warningFlag: !nextWarningFlag } : t)));
     }
-  }, [filters.warningOnly, txns]);
+  }, []);
+
+  const handleIgnored = useCallback((info: { scope: "item" | "name"; transactionId: string; nameKey: string }) => {
+    setTxns((prev) =>
+      prev.filter((t) =>
+        info.scope === "item"
+          ? t.id !== info.transactionId
+          : !transactionMatchesMerchantKey(t.merchantName, t.rawDescription, info.nameKey),
+      ),
+    );
+    setListRefreshKey((k) => k + 1);
+  }, []);
+
+  /** Recategorize every selected row at once. */
+  const bulkCategorize = useCallback(
+    async (categoryId: number, categoryName: string, subcategoryName: string | null) => {
+      const ids = Array.from(selectedIdsRef.current);
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      setTxns((prev) =>
+        prev.map((t) => (idSet.has(t.id) ? { ...t, categoryId, categoryName, subcategoryName } : t)),
+      );
+      setSelectedIds(new Set());
+      try {
+        const res = await fetch("/api/transactions", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ transactionIds: ids, categoryId }),
+        });
+        if (!res.ok) throw new Error("Update failed");
+        dispatchTransactionsChanged();
+      } catch {
+        setListRefreshKey((k) => k + 1);
+      }
+    },
+    [],
+  );
+
+  const changeGroupMode = useCallback((mode: GroupMode) => {
+    setGroupMode(mode);
+    setCollapsed(new Set());
+    setCollapseAll(false);
+    setOpenGroup(null);
+    try {
+      window.localStorage.setItem(GROUP_MODE_KEY, mode);
+    } catch {
+      /* storage can be unavailable */
+    }
+    setFilters((f) => {
+      if (mode === "category") return { ...f, sortBy: "category", sortDir: "asc" };
+      if (mode === "merchant") return { ...f, sortBy: "merchant_name", sortDir: "asc" };
+      if (mode === "none") return f;
+      return f.sortBy === "posted_date" ? f : { ...f, sortBy: "posted_date", sortDir: "desc" };
+    });
+  }, []);
+
+  /** Come back to the grouping used last time on this device. */
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      try {
+        const saved = window.localStorage.getItem(GROUP_MODE_KEY);
+        if (isGroupMode(saved) && saved !== "day") changeGroupMode(saved);
+      } catch {
+        /* storage can be unavailable */
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [changeGroupMode]);
+
+  /** A rename or delete in the category menu shows on the rows right away. */
+  useEffect(() => {
+    const onCategories = (e: Event) => {
+      const detail = (e as CustomEvent<CategoriesChangedDetail>).detail;
+      if (!detail) return;
+      if (detail.kind === "sync") {
+        setListRefreshKey((k) => k + 1);
+        return;
+      }
+      setTxns((prev) => applyCategoryChangeToRows(prev, detail));
+      setBreakdown((prev) => applyCategoryChangeToRows(prev, detail));
+    };
+    window.addEventListener(FINTRK_CATEGORIES_CHANGED, onCategories);
+    return () => window.removeEventListener(FINTRK_CATEGORIES_CHANGED, onCategories);
+  }, []);
+
+  /** After an edit, refresh the totals and the color breakdown without reloading the list. */
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onChanged = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        const version = listVersionRef.current;
+        const params = buildTransactionQueryParams(filtersRef.current, 1, -1);
+        params.set("limit", "1");
+        fetch(`/api/transactions?${params}`)
+          .then((r) => r.json())
+          .then((data) => {
+            if (version !== listVersionRef.current) return;
+            const nextTotals = pickTotals(data.amountTotals);
+            if (nextTotals) setTotals(nextTotals);
+            if (Array.isArray(data.categoryBreakdown)) setBreakdown(data.categoryBreakdown);
+          })
+          .catch(() => {});
+      }, 600);
+    };
+    window.addEventListener(FINTRK_TRANSACTIONS_CHANGED, onChanged);
+    return () => {
+      clearTimeout(timer);
+      window.removeEventListener(FINTRK_TRANSACTIONS_CHANGED, onChanged);
+    };
+  }, []);
 
   const handleTimePreset = useCallback((preset: TimePresetId) => {
     setFilters((f) => {
@@ -605,56 +871,71 @@ export default function TransactionsPage() {
     });
   }, []);
 
-  const toggleDoubleChargeSuspectsFilter = useCallback(() => {
-    setFilters((f) => {
-      const turningOff = f.doubleChargeSuspects;
-      if (turningOff) {
-        setDoubleChargeSuspectMerchants([]);
-      }
-      return {
-        ...f,
-        doubleChargeSuspects: !f.doubleChargeSuspects,
-        doubleChargeMerchant: turningOff ? "" : f.doubleChargeMerchant,
-      };
-    });
-  }, []);
-
   const toggleWarningOnlyFilter = useCallback(() => {
     setFilters((f) => ({ ...f, warningOnly: !f.warningOnly }));
   }, []);
 
-  const openWatchlistReview = useCallback((merchantKey: string, displayName: string) => {
-    setWatchlistError(null);
-    setWatchlistDialog({ step: "review", merchantKey, displayName });
-  }, []);
+  const currency = totals?.currency ?? txns[0]?.baseCurrency ?? "USD";
 
-  const confirmWatchlistRemoval = useCallback(async () => {
-    if (watchlistDialog.step !== "confirm_remove") return;
-    const { merchantKey, displayName } = watchlistDialog;
-    setWatchlistRemoving(true);
-    setWatchlistError(null);
-    try {
-      const res = await fetch("/api/transactions/double-charge-watchlist", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ merchantKey, displayName }),
-      });
-      if (!res.ok) {
-        const json = await res.json().catch(() => ({}));
-        throw new Error(typeof json.error === "string" ? json.error : "Could not update watchlist");
+  /** Every category in the current filter with its real totals, largest spend first. */
+  const categoryList = useMemo(() => {
+    const byKey = new Map<string, CategorySummary>();
+    for (const row of breakdown) {
+      if (row.currency !== currency) continue;
+      const key = categoryKey(row.categoryName);
+      let item = byKey.get(key);
+      if (!item) {
+        item = {
+          key,
+          id: row.groupId ?? 0,
+          name: row.categoryName?.trim() || null,
+          out: 0,
+          in: 0,
+          count: 0,
+          counted: false,
+          subs: [],
+        };
+        byKey.set(key, item);
       }
-      setWatchlistDialog({ step: "idle" });
-      setFilters((f) => ({
-        ...f,
-        doubleChargeMerchant: f.doubleChargeMerchant === merchantKey ? "" : f.doubleChargeMerchant,
-      }));
-      setListRefreshKey((k) => k + 1);
-    } catch (err) {
-      setWatchlistError(err instanceof Error ? err.message : "Could not update watchlist");
-    } finally {
-      setWatchlistRemoving(false);
+      item.count += row.count;
+      if (!row.excluded) {
+        item.out += row.out;
+        item.in += row.in;
+        item.counted = true;
+      }
+      item.subs.push({
+        id: row.subcategoryName ? row.categoryId : null,
+        name: row.subcategoryName?.trim() || null,
+        out: row.out,
+        in: row.in,
+        count: row.count,
+        counted: !row.excluded,
+      });
     }
-  }, [watchlistDialog]);
+    const list = Array.from(byKey.values());
+    for (const item of list) item.subs.sort((a, b) => b.out - a.out || b.in - a.in);
+    return list.sort(
+      (a, b) => b.out - a.out || b.in - a.in || (a.name ?? "~").localeCompare(b.name ?? "~"),
+    );
+  }, [breakdown, currency]);
+
+  const focusedGroupId = filters.categoryGroupId ? Number(filters.categoryGroupId) : null;
+  const openCategoryId =
+    groupMode !== "category"
+      ? null
+      : (focusedGroupId ?? openGroup ?? (categoryList.length === 1 ? categoryList[0].id : null));
+  /** In the category overview only the open category is listed; totals stay whole. */
+  const listGroupId = groupMode === "category" ? (openCategoryId ?? -1) : undefined;
+  useEffect(() => {
+    listGroupIdRef.current = listGroupId;
+  });
+
+  /** Data changed on another device or tab: reload the rows on screen. */
+  useEffect(() => {
+    const reload = () => setListRefreshKey((k) => k + 1);
+    window.addEventListener(FINTRK_DATA_REFRESHED, reload);
+    return () => window.removeEventListener(FINTRK_DATA_REFRESHED, reload);
+  }, []);
 
   /** Initial / filter change: replace list from page 1. */
   useEffect(() => {
@@ -662,33 +943,41 @@ export default function TransactionsPage() {
     listVersionRef.current += 1;
     setLoading(true);
     loadMoreGuardRef.current = false;
-    const params = buildTransactionQueryParams(filters, 1);
+    const params = buildTransactionQueryParams(filters, 1, listGroupId);
+    const url = `/api/transactions?${params}`;
+    // Paint the last copy of this exact view at once; the request below replaces it.
+    const cached = peekCached<{ data?: Transaction[]; total?: number; listTotal?: number }>(url);
+    if (cached?.data.data) {
+      setTxns(dedupeTransactionsById(cached.data.data));
+      if (typeof cached.data.total === "number") setTotal(cached.data.total);
+      if (typeof cached.data.listTotal === "number") setListTotal(cached.data.listTotal);
+    }
     void (async () => {
       try {
-        const res = await fetch(`/api/transactions?${params}`);
+        const res = await fetch(url);
         const data = await res.json();
         if (cancelled) return;
         if (data.data) {
           setTxns(dedupeTransactionsById(data.data));
           setTotal(typeof data.total === "number" ? data.total : 0);
+          setListTotal(
+            typeof data.listTotal === "number" ? data.listTotal : typeof data.total === "number" ? data.total : 0,
+          );
           setStatementCount(typeof data.statementCount === "number" ? data.statementCount : 0);
-          if (Array.isArray(data.doubleChargeSuspectMerchants)) {
-            setDoubleChargeSuspectMerchants(data.doubleChargeSuspectMerchants);
-          } else if (!filters.doubleChargeSuspects) {
-            setDoubleChargeSuspectMerchants([]);
-          }
+          setTotals(pickTotals(data.amountTotals));
+          setBreakdown(Array.isArray(data.categoryBreakdown) ? data.categoryBreakdown : []);
         } else {
           setTxns([]);
           setTotal(0);
+          setListTotal(0);
           setStatementCount(0);
-          setDoubleChargeSuspectMerchants([]);
         }
       } catch {
         if (!cancelled) {
           setTxns([]);
           setTotal(0);
+          setListTotal(0);
           setStatementCount(0);
-          setDoubleChargeSuspectMerchants([]);
         }
       } finally {
         if (!cancelled) setLoading(false);
@@ -697,18 +986,19 @@ export default function TransactionsPage() {
     return () => {
       cancelled = true;
     };
-  }, [filters, listRefreshKey]);
+  }, [filters, listRefreshKey, listGroupId]);
 
   const loadMore = useCallback(async () => {
     if (loading || loadMoreGuardRef.current) return;
-    const len = txnsLengthRef.current;
-    if (len >= total || total === 0) return;
+    const len = txnsRef.current.length;
+    if (len >= listTotal || listTotal === 0) return;
     const version = listVersionRef.current;
     loadMoreGuardRef.current = true;
     setLoadingMore(true);
     const nextPage = Math.floor(len / TRANSACTION_PAGE_SIZE) + 1;
     try {
-      const params = buildTransactionQueryParams(filters, nextPage);
+      const params = buildTransactionQueryParams(filters, nextPage, listGroupId);
+      params.set("rowsOnly", "1");
       const res = await fetch(`/api/transactions?${params}`);
       const data = await res.json();
       if (version !== listVersionRef.current) return;
@@ -725,6 +1015,7 @@ export default function TransactionsPage() {
         });
       }
       if (typeof data.total === "number") setTotal(data.total);
+      if (typeof data.listTotal === "number") setListTotal(data.listTotal);
       if (typeof data.statementCount === "number") setStatementCount(data.statementCount);
     } catch {
       /* keep existing rows */
@@ -732,26 +1023,44 @@ export default function TransactionsPage() {
       loadMoreGuardRef.current = false;
       setLoadingMore(false);
     }
-  }, [filters, loading, total]);
+  }, [filters, loading, listTotal, listGroupId]);
 
-  const hasMore = total > 0 && txns.length < total;
+  const hasMore = listTotal > 0 && txns.length < listTotal;
 
   useEffect(() => {
     const root = tableScrollRef.current;
     const el = scrollSentinelRef.current;
-    if (!root || !el || !hasMore || loading) return;
+    if (!root || !el || !hasMore || loading || collapseAll) return;
     const obs = new IntersectionObserver(
       (entries) => {
         const hit = entries.some((e) => e.isIntersecting);
         if (hit) void loadMore();
       },
-      { root, rootMargin: "120px 0px 200px 0px", threshold: 0 },
+      // Ask for the next page about two screens before the reader gets there.
+      { root, rootMargin: "120px 0px 1600px 0px", threshold: 0 },
     );
     obs.observe(el);
     return () => obs.disconnect();
-  }, [hasMore, loadMore, loading, txns.length]);
+  }, [hasMore, loadMore, loading, txns.length, collapseAll, openCategoryId]);
 
   const toggleSort = (col: string) => {
+    // Groups follow the sort: by amount there are no groups, by date they are days.
+    const nextMode: GroupMode | null =
+      col === "base_amount" && groupMode !== "none"
+        ? "none"
+        : col === "posted_date" && (groupMode === "category" || groupMode === "merchant" || groupMode === "none")
+          ? "day"
+          : null;
+    if (nextMode) {
+      setGroupMode(nextMode);
+      setCollapsed(new Set());
+      setCollapseAll(false);
+      try {
+        window.localStorage.setItem(GROUP_MODE_KEY, nextMode);
+      } catch {
+        /* storage can be unavailable */
+      }
+    }
     setFilters((f) => ({
       ...f,
       sortBy: col,
@@ -774,53 +1083,203 @@ export default function TransactionsPage() {
       if (!res.ok) throw new Error(typeof deleteJson.error === "string" ? deleteJson.error : "Delete failed");
       setSelectedIds(new Set());
       setDeleteConfirmOpen(false);
-      const params = buildTransactionQueryParams(filters, 1);
-      const refresh = await fetch(`/api/transactions?${params}`);
-      const listJson = await refresh.json();
-      if (listJson.data) {
-        setTxns(dedupeTransactionsById(listJson.data));
-        setTotal(typeof listJson.total === "number" ? listJson.total : 0);
-        setStatementCount(typeof listJson.statementCount === "number" ? listJson.statementCount : 0);
-      }
+      setListRefreshKey((k) => k + 1);
       dispatchTransactionsChanged();
     } catch (e) {
       setDeleteError(e instanceof Error ? e.message : "Something went wrong");
     } finally {
       setDeleteInProgress(false);
     }
-  }, [selectedIds, filters]);
+  }, [selectedIds]);
 
   const selectedCount = selectedIds.size;
+
+  const openCategory = openCategoryId == null ? null : (categoryList.find((c) => c.id === openCategoryId) ?? null);
+  /** Rows that belong under the open category (older rows stay out while the new ones load). */
+  const openRows = useMemo(
+    () => (openCategory ? txns.filter((t) => categoryKey(t.categoryName) === openCategory.key) : []),
+    [txns, openCategory],
+  );
+  const groups = useMemo(
+    () => (groupMode === "category" ? buildGroups(openRows, "subcategory") : buildGroups(txns, groupMode)),
+    [txns, openRows, groupMode],
+  );
+  const amountScale = useMemo(() => amountScaleFor(txns), [txns]);
+  const isCollapsed = useCallback(
+    (key: string) => (groupMode === "category" ? false : collapseAll !== collapsed.has(key)),
+    [groupMode, collapseAll, collapsed],
+  );
+
+  const selectedNet = useMemo(() => {
+    if (selectedIds.size === 0) return 0;
+    let sum = 0;
+    for (const t of txns) {
+      if (selectedIds.has(t.id)) sum += parseFloat(t.baseAmount) || 0;
+    }
+    return sum;
+  }, [selectedIds, txns]);
+
+  useEffect(() => {
+    visibleIdsRef.current = groups.flatMap((g) => (isCollapsed(g.key) ? [] : g.rows.map((r) => r.id)));
+  }, [groups, isCollapsed]);
+
+  const listedRows = groupMode === "category" ? openRows : txns;
+  const allLoadedSelected = listedRows.length > 0 && listedRows.every((t) => selectedIds.has(t.id));
+  const allCollapsed = groups.length > 0 && groups.every((g) => isCollapsed(g.key));
+
+  /** Open one category in the overview and bring its header to the top of the list. */
+  const toggleCategory = useCallback((id: number) => {
+    setOpenGroup((prev) => (prev === id ? null : id));
+    requestAnimationFrame(() => {
+      const root = tableScrollRef.current;
+      const head = root?.querySelector<HTMLElement>(`[data-category-group="${id}"]`);
+      if (!root || !head) return;
+      const columnHead = root.querySelector<HTMLElement>("[data-column-head]");
+      const offset = columnHead && columnHead.offsetHeight > 0 ? columnHead.offsetHeight : 0;
+      root.scrollTop += head.getBoundingClientRect().top - root.getBoundingClientRect().top - offset;
+    });
+  }, []);
+
+  const toggleCollapsed = useCallback((key: string) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+
+  const focusCategoryGroup = useCallback((id: number | null) => {
+    setFilters((f) => ({ ...f, categoryGroupId: id == null ? "" : String(id), categoryId: "" }));
+    setOpenGroup(null);
+  }, []);
+
+  const focusCategoryLeaf = useCallback((id: number | null) => {
+    setFilters((f) => ({ ...f, categoryId: id == null ? "" : String(id) }));
+  }, []);
+
+  const applyRowFilter = useCallback((txn: Transaction, kind: RowFilterKind, scope: RowFilterScope) => {
+    const posted = txn.postedDate;
+    const range =
+      scope === "month"
+        ? monthKeyToDateRange(posted.slice(0, 7))
+        : scope === "year"
+          ? yearKeyToDateRange(posted.slice(0, 4))
+          : { dateFrom: "", dateTo: "" };
+    let categoryGroupId = "";
+    let categoryId = "";
+    if (kind === "category" || kind === "subcategory") {
+      for (const category of userCats) {
+        if (category.id === txn.categoryId) {
+          categoryGroupId = String(category.id);
+          break;
+        }
+        const sub = category.subcategories.find((item) => item.id === txn.categoryId);
+        if (sub) {
+          if (kind === "category") categoryGroupId = String(category.id);
+          else categoryId = String(sub.id);
+          break;
+        }
+      }
+      if (kind === "subcategory" && !categoryId && txn.categoryId != null && txn.subcategoryName) {
+        categoryId = String(txn.categoryId);
+      }
+      if (kind === "category" && !categoryGroupId && txn.categoryId != null && !txn.subcategoryName) {
+        categoryGroupId = String(txn.categoryId);
+      }
+    }
+    setFilters((current) => ({
+      ...DEFAULT_TXN_FILTERS,
+      sortBy: current.sortBy,
+      sortDir: current.sortDir,
+      dateFrom: range.dateFrom,
+      dateTo: range.dateTo,
+      merchant: kind === "merchant" ? transactionMerchantKey(txn.merchantName, txn.rawDescription) : "",
+      label: kind === "label" ? (txn.label?.trim() ?? "") : "",
+      categoryGroupId,
+      categoryId,
+    }));
+    setRowMenu(null);
+  }, [userCats]);
+
+  /** Keyboard: arrows or J/K move, X selects, C / L / N open the category, label and note editors. */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || hasOpenEscapeLayer()) return;
+      if (e.key === "Escape" && txnFiltersDirty(filtersRef.current)) {
+        e.preventDefault();
+        setFilters({ ...DEFAULT_TXN_FILTERS });
+        return;
+      }
+      const target = e.target instanceof HTMLElement ? e.target : null;
+      if (target) {
+        const tag = target.tagName;
+        const typing =
+          (tag === "INPUT" && (target as HTMLInputElement).type !== "checkbox") ||
+          tag === "TEXTAREA" ||
+          tag === "SELECT" ||
+          target.isContentEditable;
+        if (typing) return;
+      }
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      const root = tableScrollRef.current;
+      if (!root) return;
+
+      if (e.key === "/") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
+      if (e.key === "Escape") {
+        if (selectedIdsRef.current.size > 0) setSelectedIds(new Set());
+        return;
+      }
+
+      const rows = Array.from(root.querySelectorAll<HTMLElement>("[data-txn-row]"));
+      if (rows.length === 0) return;
+      const focused =
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement.closest<HTMLElement>("[data-txn-row]")
+          : null;
+      const current =
+        focused ?? rows.find((r) => r.dataset.txnId === lastRowIdRef.current) ?? null;
+
+      const down = e.key === "ArrowDown" || e.key === "j";
+      const up = e.key === "ArrowUp" || e.key === "k";
+      if (down || up) {
+        e.preventDefault();
+        const i = current ? rows.indexOf(current) : -1;
+        const next = rows[down ? Math.min(rows.length - 1, i + 1) : Math.max(0, i - 1)];
+        if (next) {
+          next.focus({ preventScroll: true });
+          next.scrollIntoView({ block: "nearest" });
+          lastRowIdRef.current = next.dataset.txnId ?? null;
+        }
+        return;
+      }
+      if (!current) return;
+      const id = current.dataset.txnId;
+      if (!id) return;
+      const rowItselfFocused = document.activeElement === current || document.activeElement === document.body;
+      if (e.key === "x" || (e.key === " " && rowItselfFocused)) {
+        e.preventDefault();
+        handleSelect(id, e.shiftKey);
+        return;
+      }
+      const trigger = e.key === "c" ? "category" : e.key === "l" ? "label" : e.key === "n" ? "note" : null;
+      if (trigger) {
+        e.preventDefault();
+        lastRowIdRef.current = id;
+        current.querySelector<HTMLElement>(`[data-cell-trigger="${trigger}"]`)?.click();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [handleSelect]);
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-app-canvas">
       <div className="mx-auto flex min-h-0 w-full max-w-7xl flex-1 flex-col px-2.5 py-3 sm:px-4 sm:py-4">
-        {selectedCount > 0 && (
-          <motion.div
-            initial={{ opacity: 0, y: -6 }}
-            animate={{ opacity: 1, y: 0 }}
-            className="mb-3 flex shrink-0 flex-col gap-2 rounded-lg border border-red-500/25 bg-red-500/[0.08] px-2.5 py-2.5 sm:mb-4 sm:flex-row sm:items-center sm:justify-between sm:rounded-xl sm:px-4 sm:py-3"
-          >
-            <p className="text-sm text-foreground">
-              <span className="font-medium text-white">{selectedCount}</span>
-              {" "}transaction{selectedCount === 1 ? "" : "s"} selected
-            </p>
-            <Button
-              type="button"
-              variant="destructive"
-              size="sm"
-              className="border-red-500/40 bg-red-600/90 text-white hover:bg-red-600"
-              onClick={() => {
-                setDeleteError(null);
-                setDeleteConfirmOpen(true);
-              }}
-            >
-              <Trash2 className="w-3.5 h-3.5 mr-1.5" />
-              Delete transaction{selectedCount === 1 ? "" : "s"}
-            </Button>
-          </motion.div>
-        )}
-
         {deleteConfirmOpen && (
           <div
             className="fixed inset-0 z-[200] flex items-center justify-center bg-black/75 p-4"
@@ -876,132 +1335,27 @@ export default function TransactionsPage() {
           </div>
         )}
 
-        {watchlistDialog.step !== "idle" && (
-          <div
-            className="fixed inset-0 z-[200] flex items-center justify-center bg-black/75 p-4"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="double-charge-watchlist-title"
-            onClick={() => {
-              if (!watchlistRemoving) {
-                setWatchlistDialog({ step: "idle" });
-                setWatchlistError(null);
-              }
-            }}
-          >
-            <div
-              className="w-full max-w-md rounded-xl border border-chart-border bg-popover p-6 shadow-2xl"
-              onClick={(e) => e.stopPropagation()}
-            >
-              {watchlistDialog.step === "review" ? (
-                <>
-                  <h2 id="double-charge-watchlist-title" className="text-lg font-semibold text-white">
-                    Review double-charge suspect
-                  </h2>
-                  <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
-                    <span className="font-medium text-white">{watchlistDialog.displayName}</span> matched
-                    as a possible duplicate charge. Keep monitoring this merchant, or remove them from your
-                    double-charge watchlist.
-                  </p>
-                  {watchlistError && (
-                    <p className="mt-3 text-sm text-red-400" role="alert">
-                      {watchlistError}
-                    </p>
-                  )}
-                  <div className="mt-6 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:justify-end">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      className="text-foreground"
-                      onClick={() => setWatchlistDialog({ step: "idle" })}
-                    >
-                      Cancel
-                    </Button>
-                    <Button
-                      type="button"
-                      className="bg-[#FF6F69]/20 text-[#FF6F69] hover:bg-[#FF6F69]/28"
-                      onClick={() =>
-                        setWatchlistDialog({
-                          step: "confirm_remove",
-                          merchantKey: watchlistDialog.merchantKey,
-                          displayName: watchlistDialog.displayName,
-                        })
-                      }
-                    >
-                      No - remove from watchlist
-                    </Button>
-                    <Button
-                      type="button"
-                      className="bg-[#0BC18D] text-white hover:bg-[#0BC18D]/90"
-                      onClick={() => setWatchlistDialog({ step: "idle" })}
-                    >
-                      Maybe - keep on watchlist
-                    </Button>
-                  </div>
-                </>
-              ) : (
-                <>
-                  <h2 id="double-charge-watchlist-title" className="text-lg font-semibold text-white">
-                    Remove from watchlist permanently?
-                  </h2>
-                  <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
-                    Are you sure?{" "}
-                    <span className="font-medium text-white">{watchlistDialog.displayName}</span> will be
-                    permanently removed from your double-charge watchlist and will never appear in Double-charge
-                    Suspects again.
-                  </p>
-                  {watchlistError && (
-                    <p className="mt-3 text-sm text-red-400" role="alert">
-                      {watchlistError}
-                    </p>
-                  )}
-                  <div className="mt-6 flex flex-wrap justify-end gap-2">
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      disabled={watchlistRemoving}
-                      className="text-foreground"
-                      onClick={() =>
-                        setWatchlistDialog({
-                          step: "review",
-                          merchantKey: watchlistDialog.merchantKey,
-                          displayName: watchlistDialog.displayName,
-                        })
-                      }
-                    >
-                      Back
-                    </Button>
-                    <Button
-                      type="button"
-                      disabled={watchlistRemoving}
-                      className="bg-red-600 text-white hover:bg-red-600/90"
-                      onClick={() => void confirmWatchlistRemoval()}
-                    >
-                      {watchlistRemoving ? "Removing…" : "Confirm removal"}
-                    </Button>
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
-        )}
-
         {/* Search + Amount range + Filters; extra filters slide open below */}
         <div className="mb-3 min-w-0 shrink-0 sm:mb-4">
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             transition={{ delay: 0.1 }}
-            className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center sm:gap-3"
+            className="flex min-w-0 flex-col gap-6 pt-5 pb-4 sm:flex-row sm:flex-nowrap sm:items-center sm:gap-3"
           >
+            <ResetFiltersButton
+              onClick={() => setFilters({ ...DEFAULT_TXN_FILTERS })}
+              disabled={!txnFiltersDirty(filters)}
+            />
             <div className="relative w-full min-w-0 shrink-0 sm:w-[16.666%]">
               <Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground sm:left-3" />
               <input
+                ref={searchInputRef}
                 type="text"
                 placeholder="Search…"
                 value={filters.search}
                 onChange={(e) => setFilters((f) => ({ ...f, search: e.target.value }))}
-                className="w-full rounded-lg border border-chart-border bg-background py-2 pl-9 pr-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-[#0BC18D]/40 focus:outline-none focus:ring-1 focus:ring-[#0BC18D]/20 sm:py-2.5 sm:pl-10"
+                className="h-10 w-full rounded-xl border border-chart-border bg-background py-0 pl-9 pr-3 text-sm text-foreground placeholder:text-muted-foreground focus:border-[#0BC18D]/40 focus:outline-none focus:ring-1 focus:ring-[#0BC18D]/20 sm:pl-10"
               />
             </div>
             <div className="min-w-0 w-full sm:max-w-[22%] sm:flex-none">
@@ -1027,31 +1381,6 @@ export default function TransactionsPage() {
             <div className="flex w-full shrink-0 justify-stretch gap-2 sm:w-auto sm:justify-start">
               <button
                 type="button"
-                onClick={toggleDoubleChargeSuspectsFilter}
-                aria-pressed={filters.doubleChargeSuspects}
-                aria-label={
-                  filters.doubleChargeSuspects
-                    ? "Double-charge suspects filter on. Click to show all transactions."
-                    : "Show double-charge suspects only"
-                }
-                title={
-                  filters.doubleChargeSuspects
-                    ? "Double-charge suspects on — click again to show all transactions"
-                    : "Filter to suspected duplicate charges at the same merchant"
-                }
-                className={cn(
-                  "inline-flex min-h-[2.5rem] min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-semibold transition-all sm:flex-none sm:px-3.5",
-                  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF6F69]/45 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0a0a0a]",
-                  filters.doubleChargeSuspects
-                    ? "border-[#FF6F69]/75 bg-[#FF6F69]/14 text-[#FF6F69] shadow-[0_0_24px_-8px_rgba(255,111,105,0.65)]"
-                    : "border-chart-border bg-white/[0.045] text-muted-foreground hover:border-[#FF6F69]/40 hover:bg-[#FF6F69]/10 hover:text-[#FF6F69]/85",
-                )}
-              >
-                <Copy className="h-3.5 w-3.5 shrink-0" aria-hidden />
-                <span className="truncate">Double-charge Suspects</span>
-              </button>
-              <button
-                type="button"
                 onClick={toggleWarningOnlyFilter}
                 aria-pressed={filters.warningOnly}
                 aria-label={
@@ -1065,7 +1394,7 @@ export default function TransactionsPage() {
                     : "Show highlighted transactions only"
                 }
                 className={cn(
-                  "inline-flex min-h-[2.5rem] w-12 shrink-0 items-center justify-center rounded-xl border px-3 py-2.5 transition-all sm:w-auto",
+                  "inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border px-0 transition-all",
                   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#ECAA0B]/50 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0a0a0a]",
                   filters.warningOnly
                     ? "border-[#ECAA0B]/80 bg-[#ECAA0B]/15 text-[#ECAA0B] shadow-[0_0_24px_-8px_rgba(236,170,11,0.75)]"
@@ -1088,7 +1417,7 @@ export default function TransactionsPage() {
                 type="button"
                 onClick={() => setFiltersSheetOpen((o) => !o)}
                 className={cn(
-                  "group relative flex w-full min-w-0 items-center justify-center gap-2 overflow-hidden rounded-xl border border-[#0BC18D]/45 bg-gradient-to-br from-[#0BC18D]/18 via-[#6D28D9]/12 to-[#2CA2FF]/15 px-4 py-2.5 text-sm font-semibold text-white shadow-[0_0_28px_-10px_rgba(11,193,141,0.55)] transition-[border-color,box-shadow,transform] sm:w-auto sm:min-w-[8.5rem]",
+                  "group relative flex h-10 w-full min-w-0 items-center justify-center gap-2 overflow-hidden rounded-xl border border-[#0BC18D]/45 bg-gradient-to-br from-[#0BC18D]/18 via-[#6D28D9]/12 to-[#2CA2FF]/15 px-4 text-sm font-semibold text-white shadow-[0_0_28px_-10px_rgba(11,193,141,0.55)] transition-[border-color,box-shadow,transform] sm:w-auto sm:min-w-[8.5rem]",
                   "hover:border-[#0BC18D]/80 hover:shadow-[0_0_36px_-8px_rgba(11,193,141,0.65)] active:scale-[0.98]",
                   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0BC18D]/50 focus-visible:ring-offset-2 focus-visible:ring-offset-[#0a0a0a]",
                 )}
@@ -1114,7 +1443,7 @@ export default function TransactionsPage() {
                 />
               </button>
             </div>
-            <p className="shrink-0 text-xs leading-snug text-muted-foreground sm:ml-auto sm:text-right sm:text-sm">
+            <p className="flex h-10 shrink-0 items-center text-xs leading-none text-muted-foreground sm:ml-auto sm:text-right sm:text-sm">
               {total > 0 ? (
                 <>
                   {total.toLocaleString()} transactions
@@ -1180,7 +1509,7 @@ export default function TransactionsPage() {
                       showLabel={false}
                       options={categoryOptionsForSlicer}
                       selectedId={filters.categoryId}
-                      onSelect={(categoryId) => setFilters((f) => ({ ...f, categoryId }))}
+                      onSelect={(categoryId) => setFilters((f) => ({ ...f, categoryId, categoryGroupId: "" }))}
                     />
                   </div>
                 </div>
@@ -1189,101 +1518,404 @@ export default function TransactionsPage() {
           </div>
         </div>
 
-        {filters.doubleChargeSuspects && (
-          <DoubleChargeMerchantSlicer
-            merchants={doubleChargeSuspectMerchants}
-            selectedKey={filters.doubleChargeMerchant}
-            onSelect={(key) => setFilters((f) => ({ ...f, doubleChargeMerchant: key }))}
-          />
+        {(filters.merchant || filters.label || filters.categoryGroupId || filters.categoryId) && (
+          <div className="mb-2 flex flex-wrap items-center gap-1.5">
+            {filters.merchant ? (
+              <FilterChip
+                label="Merchant"
+                value={filters.merchant}
+                onClear={() => setFilters((f) => ({ ...f, merchant: "" }))}
+              />
+            ) : null}
+            {filters.label ? (
+              <FilterChip
+                label="Label"
+                value={filters.label}
+                onClear={() => setFilters((f) => ({ ...f, label: "" }))}
+              />
+            ) : null}
+            {filters.categoryGroupId ? (
+              <FilterChip
+                label="Category"
+                value={categoryChip(userCats, filters.categoryGroupId).value}
+                onClear={() => setFilters((f) => ({ ...f, categoryGroupId: "" }))}
+              />
+            ) : null}
+            {filters.categoryId ? (
+              <FilterChip
+                label={categoryChip(userCats, filters.categoryId).label}
+                value={categoryChip(userCats, filters.categoryId).value}
+                onClear={() => setFilters((f) => ({ ...f, categoryId: "" }))}
+              />
+            ) : null}
+          </div>
         )}
+
+        <TransactionsPulse
+          breakdown={breakdown}
+          totals={totals}
+          focusGroupId={filters.categoryGroupId ? Number(filters.categoryGroupId) : null}
+          focusLeafId={filters.categoryId ? Number(filters.categoryId) : null}
+          onFocusGroup={focusCategoryGroup}
+          onFocusLeaf={focusCategoryLeaf}
+        />
 
         {/* Transaction Table — fills remaining viewport; list scrolls inside */}
         <Card className="flex min-h-0 flex-1 flex-col overflow-hidden border-chart-border bg-chart-surface py-0 text-card-foreground shadow-chart rounded-xl sm:rounded-2xl">
           <CardContent className="flex min-h-0 flex-1 flex-col p-0">
-            {loading && txns.length === 0 ? (
+            {loading && txns.length === 0 && !(groupMode === "category" && categoryList.length > 0) ? (
               <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-4 py-8">
                 <Loader2 className="h-8 w-8 animate-spin text-[#0BC18D]/90" aria-hidden />
                 <p className="text-xs text-muted-foreground">Loading transactions…</p>
               </div>
-            ) : txns.length > 0 ? (
-              <div
-                ref={tableScrollRef}
-                className="flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-auto overscroll-y-contain [scrollbar-gutter:stable]"
-              >
-                {/* Desktop header — sticky within scroll area */}
-                <div className={cn("sticky top-0 z-10 hidden sm:grid sm:items-center sm:justify-items-stretch gap-1 border-b border-chart-border bg-chart-surface/98 px-3 py-0.5 backdrop-blur-md sm:px-4", TRANSACTION_TABLE_ROW_GRID)}>
-                  <div className="flex min-w-0 items-center justify-center gap-1">
-                    <span className="inline-flex w-7 shrink-0" aria-hidden />
+            ) : txns.length > 0 || (groupMode === "category" && categoryList.length > 0) ? (
+              <>
+                {/* Grouping and shortcuts */}
+                <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-chart-border px-2.5 py-1.5 sm:px-4">
+                  <span className="text-[9.5px] font-semibold uppercase tracking-[0.13em] text-muted-foreground">Group</span>
+                  <div className="inline-flex rounded-lg border border-chart-border bg-chart-muted p-0.5" role="radiogroup" aria-label="Group transactions by">
+                    {GROUP_OPTIONS.map(({ id, label, Icon, title }) => {
+                      const active = groupMode === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          title={title}
+                          onClick={() => changeGroupMode(id)}
+                          className={cn(
+                            "inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium transition-colors",
+                            active
+                              ? "bg-[#0BC18D]/18 text-[#0BC18D] shadow-[inset_0_0_0_1px_rgba(11,193,141,0.35)]"
+                              : "text-muted-foreground hover:text-foreground",
+                          )}
+                        >
+                          <Icon className="h-3.5 w-3.5" aria-hidden />
+                          <span className="hidden sm:inline">{label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {groupMode !== "none" && groupMode !== "category" ? (
                     <button
                       type="button"
-                      onClick={() => toggleSort("posted_date")}
-                      className="flex min-w-0 flex-1 items-center justify-center gap-1 whitespace-nowrap text-center text-[10px] font-medium leading-none tracking-wide text-muted-foreground hover:text-muted-foreground"
-                    >
-                      Date <ArrowUpDown className="h-3 w-3 shrink-0 opacity-70" aria-hidden />
-                    </button>
-                  </div>
-                  <span className="block w-full min-w-0 text-center text-[10px] font-medium leading-none tracking-wide text-muted-foreground">Description</span>
-                  <span className="block w-full min-w-0 truncate text-center text-[10px] font-medium leading-none tracking-wide text-muted-foreground">Label</span>
-                  <div className="flex min-w-0 w-full justify-center px-0.5 text-center">
-                    <span className="truncate max-w-full text-[10px] font-medium leading-none tracking-wide text-muted-foreground">Category / Subcategory</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => toggleSort("base_amount")}
-                    className="flex w-full min-w-0 items-center justify-center gap-1 text-center text-[10px] font-medium leading-none tracking-wide text-muted-foreground hover:text-muted-foreground"
-                  >
-                    Amount <ArrowUpDown className="h-3 w-3 shrink-0 opacity-70" aria-hidden />
-                  </button>
-                  <span className="block w-full text-center text-[10px] font-medium leading-none tracking-wide text-muted-foreground">Flags</span>
-                  <span className="block w-full min-w-0 text-center text-[10px] font-medium leading-none tracking-wide text-muted-foreground">Note</span>
-                  <span className="sr-only">Select and warning</span>
-                </div>
-
-                <div className="min-w-0 divide-y divide-white/10">
-                  {txns.map((txn, i) => (
-                    <TransactionTableRow
-                      key={txn.id}
-                      txn={txn}
-                      rowIndex={i}
-                      userCategories={userCats}
-                      allLabels={distinctLabels}
-                      selected={selectedIds.has(txn.id)}
-                      onToggleSelect={() => toggleSelect(txn.id)}
-                      onSavedMerchantName={saveMerchantName}
-                      onSavedLabel={saveTransactionLabel}
-                      onSavedCategory={saveCategory}
-                      onSavedNote={saveTransactionNote}
-                      onToggleWarning={() => void toggleWarningFlag(txn.id, !txn.warningFlag)}
-                      onReviewDoubleCharge={openWatchlistReview}
-                      onIgnored={(info) => {
-                        setTxns((prev) =>
-                          prev.filter((t) =>
-                            info.scope === "item"
-                              ? t.id !== info.transactionId
-                              : !transactionMatchesMerchantKey(t.merchantName, t.rawDescription, info.nameKey),
-                          ),
-                        );
-                        setListRefreshKey((k) => k + 1);
+                      onClick={() => {
+                        setCollapseAll(!allCollapsed);
+                        setCollapsed(new Set());
                       }}
-                    />
-                  ))}
+                      className="inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-chart-hover hover:text-foreground"
+                    >
+                      {allCollapsed ? (
+                        <ChevronsUpDown className="h-3.5 w-3.5" aria-hidden />
+                      ) : (
+                        <ChevronsDownUp className="h-3.5 w-3.5" aria-hidden />
+                      )}
+                      {allCollapsed ? "Expand all" : "Collapse all"}
+                    </button>
+                  ) : null}
+                  <span className="ml-auto hidden items-center gap-1 text-[10px] text-muted-foreground/80 xl:inline-flex">
+                    <span className="tx-kbd">↑</span>
+                    <span className="tx-kbd">↓</span>
+                    move
+                    <span className="tx-kbd ml-2">C</span>
+                    category
+                    <span className="tx-kbd ml-2">L</span>
+                    label
+                    <span className="tx-kbd ml-2">N</span>
+                    note
+                    <span className="tx-kbd ml-2">X</span>
+                    select
+                    <span className="tx-kbd ml-2">/</span>
+                    search
+                  </span>
                 </div>
-
-                {/* Infinite scroll sentinel */}
-                {hasMore ? (
-                  <div
-                    ref={scrollSentinelRef}
-                    className="flex min-h-[48px] shrink-0 items-center justify-center gap-2 border-t border-chart-border px-4 py-2"
-                  >
-                    {loadingMore ? (
-                      <>
-                        <Loader2 className="h-5 w-5 shrink-0 animate-spin text-[#0BC18D]/85" aria-hidden />
-                        <span className="text-[10px] text-muted-foreground">Loading more…</span>
-                      </>
-                    ) : null}
+                <div
+                  ref={tableScrollRef}
+                  onFocusCapture={(e) => {
+                    const row = (e.target as HTMLElement).closest<HTMLElement>("[data-txn-row]");
+                    if (row?.dataset.txnId) lastRowIdRef.current = row.dataset.txnId;
+                  }}
+                  className={cn(
+                    "flex min-h-0 flex-1 flex-col overflow-y-auto overflow-x-auto overscroll-y-contain [scrollbar-gutter:stable] transition-opacity",
+                    loading && "opacity-60",
+                  )}
+                >
+                  {/* Desktop header — sticky within scroll area */}
+                  <div data-column-head className={cn("sticky top-0 z-10 hidden h-[26px] shrink-0 sm:grid sm:items-center sm:justify-items-stretch gap-1 border-b border-chart-border bg-popover px-3 sm:px-4", TRANSACTION_TABLE_ROW_GRID)}>
+                    <div className="flex min-w-0 items-center justify-center gap-1">
+                      <span className="inline-flex w-7 shrink-0" aria-hidden />
+                      <button
+                        type="button"
+                        onClick={() => toggleSort("posted_date")}
+                        className={cn(
+                          "flex min-w-0 flex-1 cursor-pointer items-center justify-center gap-1 whitespace-nowrap text-center text-[10px] font-medium leading-none tracking-wide hover:text-foreground",
+                          filters.sortBy === "posted_date" ? "text-foreground" : "text-muted-foreground",
+                        )}
+                      >
+                        Date <ArrowUpDown className="h-3 w-3 shrink-0 opacity-70" aria-hidden />
+                      </button>
+                    </div>
+                    <span className="block w-full min-w-0 text-center text-[10px] font-medium leading-none tracking-wide text-muted-foreground">Description</span>
+                    <span className="block w-full min-w-0 truncate text-center text-[10px] font-medium leading-none tracking-wide text-muted-foreground">Label</span>
+                    <div className="flex min-w-0 w-full justify-center px-0.5 text-center">
+                      <span className="truncate max-w-full text-[10px] font-medium leading-none tracking-wide text-muted-foreground">Category / Subcategory</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => toggleSort("base_amount")}
+                      className={cn(
+                        "flex w-full min-w-0 cursor-pointer items-center justify-center gap-1 text-center text-[10px] font-medium leading-none tracking-wide hover:text-foreground",
+                        filters.sortBy === "base_amount" ? "text-foreground" : "text-muted-foreground",
+                      )}
+                    >
+                      Amount <ArrowUpDown className="h-3 w-3 shrink-0 opacity-70" aria-hidden />
+                    </button>
+                    <span className="block w-full text-center text-[10px] font-medium leading-none tracking-wide text-muted-foreground">Flags</span>
+                    <span className="block w-full min-w-0 text-center text-[10px] font-medium leading-none tracking-wide text-muted-foreground">Note</span>
+                    <div className="flex items-center justify-start pl-[3px]">
+                      <input
+                        type="checkbox"
+                        checked={allLoadedSelected}
+                        onChange={(e) => selectMany(visibleIdsRef.current, e.target.checked)}
+                        aria-label="Select every loaded transaction"
+                        title="Select every loaded transaction"
+                        className="tx-check h-3.5 w-3.5 cursor-pointer"
+                      />
+                    </div>
                   </div>
-                ) : null}
-              </div>
+
+                  {(() => {
+                    const rowsOf = (rows: Transaction[], startIndex: number) => (
+                      <div className="min-w-0 divide-y divide-chart-border/60">
+                        {rows.map((txn, i) => (
+                          <TxnRow
+                            key={txn.id}
+                            txn={txn}
+                            rowIndex={startIndex + i}
+                            userCategories={userCats}
+                            allLabels={distinctLabels}
+                            selected={selectedIds.has(txn.id)}
+                            amountScale={amountScale}
+                            onSelect={handleSelect}
+                            onWarning={toggleWarningFlag}
+                            onContextMenu={(event) => setRowMenu({ x: event.clientX, y: event.clientY, txn })}
+                            onSavedMerchantName={saveMerchantName}
+                            onSavedLabel={saveTransactionLabel}
+                            onSavedCategory={saveCategory}
+                            onSavedNote={saveTransactionNote}
+                            onIgnored={handleIgnored}
+                          />
+                        ))}
+                      </div>
+                    );
+                    const selectionOf = (rows: Transaction[]): "none" | "some" | "all" => {
+                      const n = rows.reduce((sum, r) => sum + (selectedIds.has(r.id) ? 1 : 0), 0);
+                      return n === 0 ? "none" : n === rows.length ? "all" : "some";
+                    };
+                    const sentinel = hasMore ? (
+                      <div
+                        ref={scrollSentinelRef}
+                        className="flex min-h-[44px] shrink-0 items-center justify-center gap-2 border-t border-chart-border px-4 py-2"
+                      >
+                        {loadingMore ? (
+                          <>
+                            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#0BC18D]/85" aria-hidden />
+                            <span className="text-[10px] text-muted-foreground">Loading more…</span>
+                          </>
+                        ) : collapseAll ? (
+                          <button
+                            type="button"
+                            onClick={() => void loadMore()}
+                            className="cursor-pointer rounded-md px-2.5 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-chart-hover hover:text-foreground"
+                          >
+                            Load earlier transactions
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null;
+
+                    if (groupMode === "category") {
+                      const spendTotal = totals?.out ?? 0;
+                      return (
+                        <>
+                          {categoryList.map((cat) => {
+                            const open = openCategory?.key === cat.key;
+                            const share =
+                              cat.counted && spendTotal > 0 && cat.out > 0
+                                ? `${((cat.out / spendTotal) * 100).toFixed(cat.out / spendTotal < 0.1 ? 1 : 0)}% of spend`
+                                : !cat.counted
+                                  ? "not counted in totals"
+                                  : null;
+                            const loadedAll = open && !hasMore && !loading;
+                            return (
+                              <section key={cat.key} className="min-w-0" aria-label={cat.name ?? "Uncategorized"} data-category-group={cat.id}>
+                                <TransactionGroupHeader
+                                  title={cat.name ?? "Uncategorized"}
+                                  hint={null}
+                                  countLabel={`${cat.count.toLocaleString()} ${cat.count === 1 ? "transaction" : "transactions"}`}
+                                  meta={share}
+                                  out={cat.out}
+                                  income={cat.in}
+                                  currency={currency}
+                                  parts={cat.subs
+                                    .filter((sub) => sub.counted && sub.out > 0)
+                                    .map((sub) => ({
+                                      label: sub.name ?? cat.name ?? "Uncategorized",
+                                      color: palette.sub(cat.name, sub.name),
+                                      value: sub.out,
+                                    }))}
+                                  accent={palette.category(cat.name)}
+                                  categoryName={cat.name}
+                                  collapsed={!open}
+                                  onToggle={() => toggleCategory(cat.id)}
+                                  selection={open ? selectionOf(openRows) : "none"}
+                                  onSelectAll={
+                                    open && openRows.length > 0
+                                      ? (select) => selectMany(openRows.map((r) => r.id), select)
+                                      : undefined
+                                  }
+                                  onFocus={cat.id !== 0 && focusedGroupId == null ? () => focusCategoryGroup(cat.id) : undefined}
+                                />
+                                {open ? (
+                                  <div className="tx-group-body">
+                                    {cat.subs.some((sub) => sub.id != null) ? (
+                                      <div className="flex flex-wrap items-center gap-1.5 border-b border-chart-border/60 px-2.5 py-1.5 sm:pl-3 sm:pr-4">
+                                        {cat.subs.map((sub) => {
+                                          const active = sub.id != null && filters.categoryId === String(sub.id);
+                                          const money = sub.out > 0 ? sub.out : sub.in;
+                                          return (
+                                            <button
+                                              key={sub.name ?? "~none"}
+                                              type="button"
+                                              disabled={sub.id == null}
+                                              aria-pressed={active}
+                                              title={active ? "Show the whole category" : `Show only ${sub.name ?? cat.name}`}
+                                              onClick={() =>
+                                                setFilters((f) => ({
+                                                  ...f,
+                                                  categoryGroupId: active ? f.categoryGroupId : String(cat.id),
+                                                  categoryId: active ? "" : String(sub.id),
+                                                }))
+                                              }
+                                              className="cat-chip inline-flex h-6 max-w-full cursor-pointer items-center gap-1.5 rounded-full px-2 text-[10.5px] font-medium disabled:cursor-default"
+                                              data-open={active ? "true" : undefined}
+                                              style={{ "--cc": palette.sub(cat.name, sub.name) } as CSSProperties}
+                                            >
+                                              <span className="cat-swatch h-2 w-2 shrink-0 rounded-full" aria-hidden />
+                                              <span className="truncate text-foreground/90">{sub.name ?? "No subcategory"}</span>
+                                              <span className="shrink-0 tabular-nums text-muted-foreground">
+                                                {formatCurrencyInteger(money, currency)}
+                                              </span>
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    ) : null}
+                                    {openRows.length === 0 && loading ? (
+                                      <div className="flex items-center justify-center gap-2 py-6 text-[11px] text-muted-foreground">
+                                        <Loader2 className="h-4 w-4 animate-spin text-[#0BC18D]/85" aria-hidden />
+                                        Loading {cat.name ?? "uncategorized"}…
+                                      </div>
+                                    ) : null}
+                                    {(() => {
+                                      let cursor = 0;
+                                      return groups.map((group, gi) => {
+                                        const start = cursor;
+                                        cursor += group.rows.length;
+                                        const subName = group.rows[0]?.subcategoryName?.trim() || null;
+                                        const fact = cat.subs.find(
+                                          (sub) => (sub.name ?? "").toLowerCase() === (subName ?? "").toLowerCase(),
+                                        );
+                                        const subCount = fact?.count ?? group.rows.length;
+                                        const partial = !loadedAll && gi === groups.length - 1 && !fact;
+                                        return (
+                                          <div
+                                            key={group.key}
+                                            className="min-w-0"
+                                            style={{ "--cc": palette.sub(cat.name, subName) } as CSSProperties}
+                                          >
+                                            <div className="tx-subgroup-head sticky top-8 z-[8] flex h-7 items-center gap-2 border-b border-chart-border/60 pl-2 pr-2.5 sm:top-[58px] sm:pl-3 sm:pr-4">
+                                              <span className="cat-swatch h-2 w-2 shrink-0 rounded-full" aria-hidden />
+                                              <span className="cat-ink truncate text-[11.5px] font-semibold">{group.title}</span>
+                                              <span className="shrink-0 text-[10.5px] tabular-nums text-muted-foreground">
+                                                {subCount.toLocaleString()}
+                                                {partial ? "+" : ""}
+                                                {fact && !fact.counted ? " · not counted in totals" : ""}
+                                              </span>
+                                              <span className="ml-auto flex shrink-0 items-center gap-3 pr-[26px] text-[11px] font-semibold tabular-nums">
+                                                {(fact?.in ?? group.in) > 0 ? (
+                                                  <span className="text-[#0E9F6E] dark:text-[#6EE7B7]">
+                                                    +{formatCurrency(fact?.in ?? group.in, currency)}
+                                                  </span>
+                                                ) : null}
+                                                {(fact?.out ?? group.out) > 0 ? (
+                                                  <span className="text-muted-foreground">
+                                                    −{formatCurrency(fact?.out ?? group.out, currency)}
+                                                  </span>
+                                                ) : null}
+                                              </span>
+                                            </div>
+                                            <div className="tx-nested-rows">{rowsOf(group.rows, start)}</div>
+                                          </div>
+                                        );
+                                      });
+                                    })()}
+                                    {sentinel}
+                                  </div>
+                                ) : null}
+                              </section>
+                            );
+                          })}
+                          <div className="h-16 shrink-0" aria-hidden />
+                        </>
+                      );
+                    }
+
+                    let rowCursor = 0;
+                    return (
+                      <>
+                        {groups.map((group, gi) => {
+                          const closed = isCollapsed(group.key);
+                          const startIndex = rowCursor;
+                          rowCursor += group.rows.length;
+                          const partial = hasMore && gi === groups.length - 1;
+                          const count = group.rows.length;
+                          return (
+                            <section key={group.key} className="min-w-0" aria-label={group.title}>
+                              {groupMode !== "none" ? (
+                                <TransactionGroupHeader
+                                  title={group.title}
+                                  hint={group.hint}
+                                  countLabel={`${count.toLocaleString()}${partial ? "+" : ""} ${count === 1 ? "transaction" : "transactions"}`}
+                                  out={group.out}
+                                  income={group.in}
+                                  currency={currency}
+                                  parts={group.parts.map((part) => ({
+                                    label: part.category ?? "Uncategorized",
+                                    color: palette.category(part.category),
+                                    value: part.value,
+                                  }))}
+                                  collapsed={closed}
+                                  onToggle={() => toggleCollapsed(group.key)}
+                                  selection={selectionOf(group.rows)}
+                                  onSelectAll={(select) => selectMany(group.rows.map((r) => r.id), select)}
+                                />
+                              ) : null}
+                              {closed || groupMode === "none" ? (
+                                closed ? null : rowsOf(group.rows, startIndex)
+                              ) : (
+                                <div className="tx-group-body">{rowsOf(group.rows, startIndex)}</div>
+                              )}
+                            </section>
+                          );
+                        })}
+                        {sentinel ?? <div className="h-16 shrink-0" aria-hidden />}
+                      </>
+                    );
+                  })()}
+                </div>
+              </>
             ) : (
               <div className="flex min-h-0 flex-1 flex-col items-center justify-center px-2 py-8 text-center sm:py-12">
                 <ArrowLeftRight className="mb-3 h-7 w-7 text-muted-foreground/50 sm:mb-4 sm:h-8 sm:w-8" />
@@ -1298,6 +1930,27 @@ export default function TransactionsPage() {
           </CardContent>
         </Card>
       </div>
+      {rowMenu ? (
+        <RowFilterMenu
+          txn={rowMenu.txn}
+          x={rowMenu.x}
+          y={rowMenu.y}
+          categories={userCats}
+          onClose={() => setRowMenu(null)}
+          onPick={(kind, scope) => applyRowFilter(rowMenu.txn, kind, scope)}
+        />
+      ) : null}
+      <BulkActionBar
+        count={selectedCount}
+        net={selectedNet}
+        currency={currency}
+        onCategorize={bulkCategorize}
+        onDelete={() => {
+          setDeleteError(null);
+          setDeleteConfirmOpen(true);
+        }}
+        onClear={clearSelection}
+      />
     </div>
   );
 }

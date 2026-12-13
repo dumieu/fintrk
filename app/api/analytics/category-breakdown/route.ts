@@ -15,6 +15,7 @@ import {
   parseInsightsFilterQuery,
   resolveInsightsSpendWindow,
 } from "@/lib/analytics/insights-filter";
+import { netOutflowSumSql } from "@/lib/db/excluded-transactions";
 import { logServerError } from "@/lib/safe-error";
 
 export const dynamic = "force-dynamic";
@@ -35,13 +36,13 @@ export async function GET(request: NextRequest) {
     const window = await resolveInsightsSpendWindow(userId, filter);
     const base = insightsBaseOutflowSql(userId, window.primaryCurrency);
     const legendParts = insightsLegendFilterSql(userId, filter);
-    const amountParts = insightsAmountSql(filter);
+    const amountParts = insightsAmountSql(userId, filter);
 
     const rows = await resilientQuery(() =>
       db
         .select({
           category: categoryRollupLabelSql,
-          total: sql<string>`SUM(ABS(CAST(${transactions.baseAmount} AS numeric)))`,
+          total: sql<string>`${netOutflowSumSql()}`,
         })
         .from(transactions)
         .leftJoin(
@@ -61,17 +62,19 @@ export async function GET(request: NextRequest) {
           ),
         )
         .groupBy(categoryRollupLabelSql)
-        .orderBy(sql`SUM(ABS(CAST(${transactions.baseAmount} AS numeric))) DESC`)
+        .orderBy(sql`${netOutflowSumSql()} DESC`)
         .limit(24),
     );
 
     return NextResponse.json(
       {
-        categoryBreakdown: rows.map((c) => ({
-          label: c.category ?? "Uncategorized",
-          amount: parseFloat(c.total ?? "0"),
-          color: analyticsCategoryColor(c.category ?? "Uncategorized"),
-        })),
+        categoryBreakdown: rows
+          .map((c) => ({
+            label: c.category ?? "Uncategorized",
+            amount: parseFloat(c.total ?? "0"),
+            color: analyticsCategoryColor(c.category ?? "Uncategorized"),
+          }))
+          .filter((c) => c.amount > 0),
         primaryCurrency: window.primaryCurrency,
         dateRangeLabel: window.dateRangeLabel,
       },

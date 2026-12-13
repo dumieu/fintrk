@@ -146,6 +146,8 @@ export default function CashflowPage() {
       <CashflowToolbar
         activePreset={activePreset}
         onTimePreset={handleTimePreset}
+        onReset={() => handleTimePreset("all")}
+        filtersDirty={activePreset !== "all"}
       />,
     );
     return () => setRibbon(null);
@@ -239,8 +241,6 @@ export default function CashflowPage() {
   return (
     <WorkspacePanelShell
       leftLabel="Insights"
-      rightLabel="Details"
-      bottomLabel="Notes"
       centerMode="fill"
     >
       <div className="flex min-h-0 flex-1 justify-center overflow-hidden bg-app-canvas">

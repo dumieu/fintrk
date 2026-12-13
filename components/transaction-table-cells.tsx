@@ -1,8 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, ChevronDown, Copy, FileText, Globe, Repeat, Search } from "lucide-react";
+import { ChevronDown, FileText, Globe, Repeat, Tag } from "lucide-react";
+import { CategoryManagerDialog, CategoryPicker, FLOATING_EDITOR_Z } from "@/components/category-picker";
+import { useEscapeLayer } from "@/lib/use-escape-layer";
+import { useCategoryPalette } from "@/lib/user-categories-store";
 import { openStatementViewer } from "@/lib/open-statement-viewer";
 import { CardNetworkLogo } from "@/components/card-network-logo";
 import { TransactionCategoryIcon } from "@/components/transaction-category-icon";
@@ -17,12 +20,32 @@ import { dispatchTransactionsChanged } from "@/lib/notify-transactions-changed";
 import { transactionDisplayName, transactionMerchantKey } from "@/lib/transaction-merchant-key";
 import { cn } from "@/lib/utils";
 
-export interface TransactionRowDoubleChargeSuspect {
-  verdict: "strong" | "likely_benign";
-  reason: string;
-  relatedIds: string[];
-  merchantKey?: string;
-  displayName?: string;
+function EditorSaveButton({
+  onClick,
+  disabled = false,
+  className,
+}: {
+  onClick: () => void;
+  disabled?: boolean;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={onClick}
+      className={cn(
+        "ml-auto inline-flex h-5 shrink-0 items-center rounded-md px-2 text-[9px] font-semibold transition-colors",
+        disabled
+          ? "cursor-not-allowed bg-chart-muted text-muted-foreground/40"
+          : "cursor-pointer bg-[#0BC18D] text-[#04281c] hover:bg-[#14d9a0]",
+        className,
+      )}
+    >
+      Save
+    </button>
+  );
 }
 
 export interface TransactionRowData {
@@ -58,7 +81,6 @@ export interface TransactionRowData {
   statementPeriodEnd: string | null;
   note: string | null;
   label: string | null;
-  doubleChargeSuspect?: TransactionRowDoubleChargeSuspect;
 }
 
 export interface TransactionTableUserSubcategory {
@@ -74,9 +96,9 @@ export interface TransactionTableUserCategory {
 }
 
 export const TRANSACTION_TABLE_ROW_GRID =
-  "sm:grid-cols-[auto_minmax(13rem,1.25fr)_minmax(4rem,5.25rem)_20.75rem_minmax(6.75rem,8.25rem)_3.75rem_minmax(7rem,0.75fr)_3.5rem]";
+  "sm:grid-cols-[auto_minmax(13rem,1.25fr)_minmax(4rem,5.25rem)_minmax(12rem,18.75rem)_minmax(9.25rem,11rem)_3.75rem_minmax(7rem,0.75fr)_3.5rem]";
 
-export const FLOATING_EDITOR_Z = 2147483646;
+export { FLOATING_EDITOR_Z };
 
 /** Account details for the hover tooltip, including the account kind. */
 function transactionSourceSubtitleTitle(txn: TransactionRowData): string {
@@ -115,7 +137,7 @@ function TransactionSourceSubtitle({ txn }: { txn: TransactionRowData }) {
 
   return (
     <span
-      className="inline-flex min-w-0 items-center text-[9px] leading-none text-muted-foreground"
+      className="inline-flex min-w-0 shrink-[40] items-center overflow-hidden text-[9px] leading-none text-muted-foreground"
       title={title}
       aria-label={title}
     >
@@ -138,55 +160,6 @@ function TransactionSourceSubtitle({ txn }: { txn: TransactionRowData }) {
           <span className="min-w-0 truncate whitespace-nowrap">{bank}</span>
         </>
       ) : null}
-    </span>
-  );
-}
-
-export function DoubleChargeSuspectBadge({
-  suspect,
-  onReviewStrong,
-}: {
-  suspect: TransactionRowDoubleChargeSuspect;
-  onReviewStrong?: (merchantKey: string, displayName: string) => void;
-}) {
-  const isStrong = suspect.verdict === "strong";
-  const label = isStrong ? "Likely double charge" : "Possible duplicate (often benign)";
-  const tooltip = `${label}: ${suspect.reason}${
-    suspect.relatedIds.length > 0 ? ` · ${suspect.relatedIds.length} related charge(s)` : ""
-  }`;
-  const className = cn(
-    "inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[9px] font-medium leading-none transition-colors",
-    isStrong
-      ? "border-[#FF6F69]/55 bg-[#FF6F69]/12 text-[#FF6F69] hover:border-[#FF6F69]/75 hover:bg-[#FF6F69]/18"
-      : "border-[#AD74FF]/45 bg-[#AD74FF]/10 text-[#AD74FF]",
-  );
-
-  const content = (
-    <>
-      <Copy className="h-2.5 w-2.5" aria-hidden />
-      {isStrong ? "Double?" : "Benign dup?"}
-    </>
-  );
-
-  if (isStrong && onReviewStrong && suspect.merchantKey) {
-    return (
-      <button
-        type="button"
-        className={className}
-        title={`${tooltip} · Click to review watchlist`}
-        aria-label={`${tooltip}. Review watchlist.`}
-        onClick={() =>
-          onReviewStrong(suspect.merchantKey!, suspect.displayName ?? suspect.merchantKey!)
-        }
-      >
-        {content}
-      </button>
-    );
-  }
-
-  return (
-    <span className={className} title={tooltip} aria-label={tooltip}>
-      {content}
     </span>
   );
 }
@@ -378,12 +351,17 @@ export function TransactionLabelCell({
 
   const persistDraft = () => void persistWith(draft, true);
 
+  useEscapeLayer(editing, () => {
+    setDraft(value ?? "");
+    setEditing(false);
+  });
+
   const editorPortal =
     editing && panelRect && typeof document !== "undefined"
       ? createPortal(
           <div
             data-label-editor-floating
-            className="flex flex-col gap-1.5 overflow-y-auto rounded-lg border border-chart-border bg-popover p-2 shadow-2xl shadow-black/70 ring-1 ring-black/50"
+            className="tx-popover flex flex-col gap-1.5 overflow-y-auto p-2"
             style={{
               position: "fixed",
               top: panelRect.top,
@@ -391,7 +369,6 @@ export function TransactionLabelCell({
               width: panelRect.width,
               maxHeight: panelRect.maxHeight,
               zIndex: LABEL_EDITOR_Z,
-              backgroundColor: "#161616",
             }}
             onClick={(e) => e.stopPropagation()}
           >
@@ -408,7 +385,10 @@ export function TransactionLabelCell({
                 persistDraft();
               }}
               onKeyDown={(e) => {
-                if (e.key === "Escape") {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  e.currentTarget.blur();
+                } else if (e.key === "Escape") {
                   setDraft(value ?? "");
                   setEditing(false);
                 }
@@ -419,7 +399,7 @@ export function TransactionLabelCell({
               aria-expanded={filteredSuggestions.length > 0}
             />
             <div
-              className="flex flex-nowrap items-center gap-1.5 whitespace-nowrap"
+              className="flex flex-wrap items-center gap-1.5"
               data-label-toggle
             >
               <span className="shrink-0 text-[9px] text-muted-foreground/80">Update for:</span>
@@ -454,6 +434,7 @@ export function TransactionLabelCell({
                   All with this name
                 </button>
               </div>
+              <EditorSaveButton onClick={persistDraft} />
             </div>
             {filteredSuggestions.length > 0 ? (
               <div
@@ -478,6 +459,7 @@ export function TransactionLabelCell({
                           });
                         }}
                       >
+                        <Tag className="mr-1.5 inline h-3 w-3 -translate-y-px text-muted-foreground/60" aria-hidden />
                         {lbl}
                       </button>
                     </li>
@@ -506,6 +488,7 @@ export function TransactionLabelCell({
         <button
           type="button"
           onClick={() => setEditing(true)}
+          data-cell-trigger="label"
           aria-label="Add or edit label"
           className={cn(
             "w-full max-w-full truncate text-left font-mono text-[11px] tabular-nums transition-[background-color,border-color,box-shadow]",
@@ -545,6 +528,11 @@ export function TransactionNoteCell({
     if (!editing) { setDraft(value ?? ""); setScope("this"); }
   }, [value, editing]);
 
+  useEscapeLayer(editing, () => {
+    setDraft(value ?? "");
+    setEditing(false);
+  });
+
   const persist = async () => {
     const trimmed = draft.trim();
     const next = trimmed === "" ? null : trimmed;
@@ -581,26 +569,32 @@ export function TransactionNoteCell({
     >
       {editing ? (
         <div className="flex flex-col gap-1.5">
-          <textarea
-            autoFocus
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onBlur={(e) => {
-              if (e.relatedTarget?.closest("[data-note-toggle]")) return;
-              void persist();
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                setDraft(value ?? "");
-                setEditing(false);
-              }
-            }}
-            rows={2}
-            className="w-full min-h-[2.25rem] resize-y rounded-md border border-chart-border bg-chart-muted px-1.5 py-1 text-[11px] leading-snug text-foreground placeholder:text-muted-foreground/80 outline-none focus:border-[#0BC18D]/60 focus:ring-1 focus:ring-[#0BC18D]/30"
-            placeholder="Note…"
-            aria-label="Transaction note"
-          />
-          <div className="flex items-center gap-1.5" data-note-toggle>
+          <div className="relative w-full" data-note-editor data-note-toggle>
+            <textarea
+              autoFocus
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              onBlur={(e) => {
+                if (e.relatedTarget?.closest("[data-note-toggle]")) return;
+                void persist();
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  e.currentTarget.blur();
+                } else if (e.key === "Escape") {
+                  setDraft(value ?? "");
+                  setEditing(false);
+                }
+              }}
+              rows={2}
+              className="w-full min-h-[2.25rem] resize-y rounded-md border border-chart-border bg-chart-muted py-1 pl-1.5 pr-12 text-[11px] leading-snug text-foreground placeholder:text-muted-foreground/80 outline-none focus:border-[#0BC18D]/60 focus:ring-1 focus:ring-[#0BC18D]/30"
+              placeholder="Note…"
+              aria-label="Transaction note"
+            />
+            <EditorSaveButton className="absolute right-1 top-1" onClick={() => void persist()} />
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5" data-note-toggle>
             <span className="shrink-0 text-[9px] text-muted-foreground/80">Update for:</span>
             <div className="inline-flex h-[20px] rounded-full border border-chart-border bg-chart-muted p-px text-[9px] font-medium">
               <button
@@ -639,6 +633,7 @@ export function TransactionNoteCell({
         <button
           type="button"
           onClick={() => setEditing(true)}
+          data-cell-trigger="note"
           aria-label="Add or edit note"
           className={cn(
             "w-full max-w-full text-left text-[11px] leading-snug transition-[background-color,border-color,box-shadow]",
@@ -680,6 +675,11 @@ export function MerchantNameEditor({
       });
     }
   }, [editing]);
+
+  useEscapeLayer(editing, () => {
+    setDraft(txn.merchantName ?? "");
+    setEditing(false);
+  });
 
   const save = useCallback(() => {
     if (savingRef.current) return;
@@ -735,6 +735,7 @@ export function MerchantNameEditor({
   return (
     <div
       className="min-w-0 space-y-1.5"
+      data-merchant-editor
       onClick={(e) => e.stopPropagation()}
     >
       <input
@@ -750,7 +751,7 @@ export function MerchantNameEditor({
         className="w-full min-w-0 rounded-md border border-chart-border bg-chart-muted px-2 py-1 text-xs font-medium text-foreground outline-none focus:border-[#0BC18D]/60 focus:ring-1 focus:ring-[#0BC18D]/30"
         aria-label="Merchant name"
       />
-      <div className="flex items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         <span className="shrink-0 text-[9px] text-muted-foreground/80">Apply to:</span>
         <div className="inline-flex h-[22px] rounded-full border border-chart-border bg-chart-muted p-px text-[9px] font-medium">
           <button
@@ -780,6 +781,7 @@ export function MerchantNameEditor({
             Only this
           </button>
         </div>
+        <EditorSaveButton onClick={save} />
       </div>
     </div>
   );
@@ -789,11 +791,11 @@ export function MerchantNameEditor({
 
 export function CategoryCellEditor({
   txn,
-  userCategories,
   onSaved,
 }: {
   txn: TransactionRowData;
-  userCategories: TransactionTableUserCategory[];
+  /** Kept for callers; the menu reads the shared category list so it is always current. */
+  userCategories?: TransactionTableUserCategory[];
   onSaved: (
     txnId: string,
     categoryId: number,
@@ -805,278 +807,145 @@ export function CategoryCellEditor({
   ) => void;
 }) {
   const [open, setOpen] = useState(false);
-  const [search, setSearch] = useState("");
+  const [managing, setManaging] = useState(false);
   const [scope, setScope] = useState<"merchant" | "label" | "this">("merchant");
-  const containerRef = useRef<HTMLDivElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
-  const [panelRect, setPanelRect] = useState<{ top: number; left: number; width: number } | null>(null);
+  const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+  const palette = useCategoryPalette();
 
   const hasLabel = Boolean(txn.label?.trim());
   const bulkMatchName = transactionDisplayName(txn.merchantName, txn.rawDescription);
   const merchantMatchKey = transactionMerchantKey(txn.merchantName, txn.rawDescription);
   const canBulkByName = merchantMatchKey.length > 0;
+  const applyScope =
+    scope === "merchant" && canBulkByName ? "merchant" : scope === "label" && hasLabel ? "label" : "this";
 
-  useEffect(() => {
-    if (!open) { setSearch(""); setPanelRect(null); return; }
-    setScope(canBulkByName ? "merchant" : "this");
-    requestAnimationFrame(() => searchRef.current?.focus());
-  }, [open, canBulkByName]);
+  const close = useCallback(() => setOpen(false), []);
 
-  const updatePanelPosition = useCallback(() => {
-    const el = containerRef.current;
-    if (!el || !open) {
-      setPanelRect(null);
-      return;
-    }
-    const rect = el.getBoundingClientRect();
-    const MARGIN = 8;
-    const width = Math.min(280, window.innerWidth - 2 * MARGIN);
-    const left = Math.max(MARGIN, Math.min(rect.left, window.innerWidth - width - MARGIN));
-    setPanelRect({ top: rect.bottom + 4, left, width });
-  }, [open]);
-
-  useLayoutEffect(() => {
-    updatePanelPosition();
-  }, [updatePanelPosition, search, scope]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onWin = () => updatePanelPosition();
-    window.addEventListener("resize", onWin);
-    window.addEventListener("scroll", onWin, true);
-    return () => {
-      window.removeEventListener("resize", onWin);
-      window.removeEventListener("scroll", onWin, true);
-    };
-  }, [open, updatePanelPosition]);
-
-  useEffect(() => {
-    if (!open) return;
-    const handler = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (containerRef.current?.contains(target)) return;
-      if ((target as Element).closest?.("[data-category-editor-floating]")) return;
-      setOpen(false);
-    };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, [open]);
-
-  const q = search.trim().toLowerCase();
-  const filtered = useMemo(() => {
-    if (!q) return userCategories;
-    return userCategories
-      .map((cat) => ({
-        ...cat,
-        subcategories: cat.subcategories.filter(
-          (s) => s.name.toLowerCase().includes(q) || cat.name.toLowerCase().includes(q),
-        ),
-      }))
-      .filter((cat) => cat.subcategories.length > 0 || cat.name.toLowerCase().includes(q));
-  }, [userCategories, q]);
-
-  const selectCategory = (subcatId: number) => {
-    const applyScope =
-      scope === "merchant" && canBulkByName
-        ? "merchant"
-        : scope === "label" && hasLabel
-          ? "label"
-          : "this";
-    let resolvedCat: string | null = null;
-    let resolvedSub: string | null = null;
-    for (const cat of userCategories) {
-      if (cat.id === subcatId) { resolvedCat = cat.name; break; }
-      const sub = cat.subcategories.find((s) => s.id === subcatId);
-      if (sub) { resolvedCat = cat.name; resolvedSub = sub.name; break; }
-    }
-    onSaved(txn.id, subcatId, applyScope, merchantMatchKey || null, txn.label, resolvedCat, resolvedSub);
+  const pick = (id: number, categoryName: string | null, subcategoryName: string | null) => {
+    onSaved(txn.id, id, applyScope, merchantMatchKey || null, txn.label, categoryName, subcategoryName);
     setOpen(false);
   };
 
-  const dropdownPanel =
-    open && panelRect && typeof document !== "undefined"
-      ? createPortal(
-          <div
-            data-category-editor-floating
-            className="flex max-h-[340px] w-[280px] flex-col overflow-hidden rounded-xl border border-chart-border bg-popover shadow-2xl backdrop-blur-lg"
-            style={{
-              position: "fixed",
-              top: panelRect.top,
-              left: panelRect.left,
-              width: panelRect.width,
-              zIndex: FLOATING_EDITOR_Z,
-              backgroundColor: "#161616",
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="shrink-0 px-2.5 pt-2 pb-1.5">
-              <div className="relative">
-                <Search className="absolute left-2 top-1/2 -translate-y-1/2 w-3 h-3 text-muted-foreground/70" />
-                <input
-                  ref={searchRef}
-                  type="text"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search categories…"
-                  className="w-full rounded-md border border-chart-border bg-chart-muted py-1.5 pl-7 pr-2 text-[11px] text-foreground placeholder:text-muted-foreground/70 outline-none focus:border-[#0BC18D]/40 focus:ring-1 focus:ring-[#0BC18D]/20"
-                />
-              </div>
-            </div>
-            <div className="shrink-0 border-b border-chart-border px-2.5 pb-2 pt-0">
-              <div className="flex flex-col gap-1.5">
-                <div className="flex flex-wrap items-center gap-1">
-                  <span className="shrink-0 text-[9px] text-muted-foreground/80">Apply to:</span>
-                  <div className="inline-flex min-h-[22px] max-w-full flex-wrap gap-0.5 rounded-full border border-chart-border bg-chart-muted p-0.5 text-[9px] font-medium">
-                    <button
-                      type="button"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => { if (canBulkByName) setScope("merchant"); }}
-                      disabled={!canBulkByName}
-                      className={cn(
-                        "rounded-full px-2 py-0.5 transition-colors whitespace-nowrap",
-                        !canBulkByName
-                          ? "cursor-not-allowed text-muted-foreground/40"
-                          : scope === "merchant"
-                            ? "cursor-pointer bg-[#0BC18D]/20 text-[#0BC18D]"
-                            : "cursor-pointer text-muted-foreground hover:text-foreground",
-                      )}
-                      title={
-                        canBulkByName
-                          ? `All transactions named “${bulkMatchName.length > 48 ? `${bulkMatchName.slice(0, 48)}…` : bulkMatchName}”`
-                          : "No merchant or description to match"
-                      }
-                    >
-                      All with this name
-                    </button>
-                    <button
-                      type="button"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => { if (hasLabel) setScope("label"); }}
-                      disabled={!hasLabel}
-                      className={cn(
-                        "rounded-full px-2 py-0.5 transition-colors whitespace-nowrap",
-                        !hasLabel
-                          ? "cursor-not-allowed text-muted-foreground/40"
-                          : scope === "label"
-                            ? "cursor-pointer bg-[#0BC18D]/20 text-[#0BC18D]"
-                            : "cursor-pointer text-muted-foreground hover:text-foreground",
-                      )}
-                      title={hasLabel ? `Label: ${txn.label}` : "No label assigned"}
-                    >
-                      {hasLabel ? txn.label : "No label"}
-                    </button>
-                    <button
-                      type="button"
-                      onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => setScope("this")}
-                      className={cn(
-                        "rounded-full px-2 py-0.5 transition-colors whitespace-nowrap cursor-pointer",
-                        scope === "this"
-                          ? "bg-[#0BC18D]/20 text-[#0BC18D]"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      Only this
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-            <div className="flex-1 overflow-y-auto overscroll-contain py-1">
-              {filtered.length === 0 ? (
-                <p className="px-3 py-4 text-center text-[11px] text-muted-foreground/70">No categories found</p>
-              ) : (
-                filtered.map((cat) => (
-                  <div key={cat.id}>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (cat.subcategories.length === 0) selectCategory(cat.id);
-                      }}
-                      className={cn(
-                        "w-full flex items-center gap-2 px-3 py-1.5 text-left text-[11px] font-semibold tracking-wide",
-                        cat.subcategories.length === 0
-                          ? "text-muted-foreground hover:bg-chart-muted cursor-pointer"
-                          : "text-muted-foreground cursor-default",
-                      )}
-                    >
-                      <div
-                        className="w-1.5 h-1.5 rounded-full shrink-0"
-                        style={{ backgroundColor: cat.color ?? "#808080" }}
-                      />
-                      {cat.name}
-                    </button>
-                    {cat.subcategories.map((sub) => {
-                      const isActive = txn.categoryId === sub.id;
-                      return (
-                        <button
-                          key={sub.id}
-                          type="button"
-                          onClick={() => selectCategory(sub.id)}
-                          className={cn(
-                            "w-full flex items-center gap-2 pl-7 pr-3 py-1.5 text-left text-[11px] transition-colors cursor-pointer",
-                            isActive
-                              ? "bg-[#0BC18D]/10 text-[#0BC18D]"
-                              : "text-muted-foreground hover:bg-chart-muted hover:text-foreground",
-                          )}
-                        >
-                          <div
-                            className="w-1 h-1 rounded-full shrink-0"
-                            style={{ backgroundColor: `${cat.color ?? "#808080"}60` }}
-                          />
-                          <span className="truncate">{sub.name}</span>
-                          {isActive && (
-                            <span className="ml-auto shrink-0 text-[9px] font-medium text-[#0BC18D]/60">current</span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                ))
-              )}
-            </div>
-          </div>,
-          document.body,
-        )
-      : null;
+  const uncategorized = !txn.categoryName;
+  const color = palette.sub(txn.categoryName, txn.subcategoryName);
+  const title = txn.subcategoryName
+    ? `${txn.categoryName ?? "Uncategorized"} · ${txn.subcategoryName}`
+    : (txn.categoryName ?? "Uncategorized");
+
+  const scopePill = (active: boolean, enabled: boolean) =>
+    cn(
+      "max-w-[9.5rem] truncate rounded-full px-2 py-0.5 transition-colors whitespace-nowrap",
+      !enabled
+        ? "cursor-not-allowed text-muted-foreground/40"
+        : active
+          ? "cursor-pointer bg-[#0BC18D]/20 text-[#0BC18D]"
+          : "cursor-pointer text-muted-foreground hover:text-foreground",
+    );
+
+  const scopeHeader = (
+    <div className="flex items-center gap-1.5">
+      <span className="shrink-0 text-[9px] text-muted-foreground/80">Apply to:</span>
+      <div className="inline-flex min-h-[22px] min-w-0 gap-0.5 rounded-full border border-chart-border bg-chart-muted p-0.5 text-[9px] font-medium">
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            if (canBulkByName) setScope("merchant");
+          }}
+          disabled={!canBulkByName}
+          className={scopePill(applyScope === "merchant", canBulkByName)}
+          title={
+            canBulkByName
+              ? `All transactions named “${bulkMatchName.length > 48 ? `${bulkMatchName.slice(0, 48)}…` : bulkMatchName}”`
+              : "No merchant or description to match"
+          }
+        >
+          All with this name
+        </button>
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            if (hasLabel) setScope("label");
+          }}
+          disabled={!hasLabel}
+          className={scopePill(applyScope === "label", hasLabel)}
+          title={hasLabel ? `All transactions labeled ${txn.label}` : "No label assigned"}
+        >
+          {hasLabel ? txn.label : "No label"}
+        </button>
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setScope("this")}
+          className={scopePill(applyScope === "this", true)}
+        >
+          Only this
+        </button>
+      </div>
+      <EditorSaveButton
+        disabled={txn.categoryId == null}
+        onClick={() => {
+          if (txn.categoryId != null) pick(txn.categoryId, txn.categoryName, txn.subcategoryName);
+        }}
+      />
+    </div>
+  );
 
   return (
-    <div
-      ref={containerRef}
-      className="relative min-w-0 w-full"
-      onClick={(e) => e.stopPropagation()}
-    >
-      {dropdownPanel}
+    <div className="relative min-w-0 w-full" onClick={(e) => e.stopPropagation()}>
+      {open ? (
+        <CategoryPicker
+          anchor={anchor}
+          currentCategoryId={txn.categoryId}
+          onPick={pick}
+          onClose={close}
+          onManage={() => {
+            setOpen(false);
+            setManaging(true);
+          }}
+          header={scopeHeader}
+        />
+      ) : null}
+      {managing ? <CategoryManagerDialog onClose={() => setManaging(false)} /> : null}
       <button
+        ref={setAnchor}
         type="button"
-        onClick={() => setOpen((value) => !value)}
-        title={
-          txn.subcategoryName
-            ? `${txn.categoryName ?? "Uncategorized"} · ${txn.subcategoryName}`
-            : (txn.categoryName ?? "Uncategorized")
-        }
+        data-cell-trigger="category"
+        data-open={open}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={() => {
+          if (!open) setScope(canBulkByName ? "merchant" : "this");
+          setOpen((value) => !value);
+        }}
+        title={title}
         className={cn(
-          "flex min-w-0 w-full items-center gap-2 whitespace-nowrap rounded-md py-0.5 -my-0.5 pr-1 transition-[box-shadow,background]",
-          open
-            ? "ring-1 ring-[#0BC18D]/40 bg-chart-muted cursor-pointer"
-            : "ring-0 hover:ring-1 hover:ring-chart-border hover:bg-chart-muted cursor-pointer",
+          "cat-chip group/cat flex min-w-0 w-full cursor-pointer items-center gap-2 whitespace-nowrap rounded-[10px] py-[3px] pl-[3px] pr-1.5",
+          uncategorized && "!bg-transparent !shadow-none outline-dashed outline-1 -outline-offset-1 outline-[#ECAA0B]/45",
         )}
+        style={{ "--cc": color } as CSSProperties}
       >
         <TransactionCategoryIcon
           categoryName={txn.categoryName}
           subcategoryName={txn.subcategoryName}
-          size="sm"
+          size="xs"
+          color={color}
         />
         <span className="min-w-0 flex-1 truncate text-left text-[12px] leading-none">
-          <span className="text-foreground">{txn.categoryName ?? "Uncategorized"}</span>
-          {txn.subcategoryName ? (
-            <span className="text-muted-foreground"> · {txn.subcategoryName}</span>
-          ) : null}
+          {uncategorized ? (
+            <span className="text-[#ECAA0B]">Categorize</span>
+          ) : (
+            <>
+              <span className="text-foreground">{txn.categoryName}</span>
+              {txn.subcategoryName ? <span className="cat-ink"> · {txn.subcategoryName}</span> : null}
+            </>
+          )}
         </span>
         <ChevronDown
           className={cn(
-            "w-3 h-3 shrink-0 transition-transform",
-            open ? "text-[#0BC18D] rotate-180" : "text-muted-foreground/50",
+            "h-3 w-3 shrink-0 transition-[transform,opacity]",
+            open ? "rotate-180 opacity-100" : "opacity-0 group-hover/cat:opacity-70",
           )}
         />
       </button>

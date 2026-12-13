@@ -50,6 +50,42 @@ export function isStrongReferenceId(ref: string | null | undefined): boolean {
 }
 
 /**
+ * Spellings of one bank reference. `PIB2605150339231952` and `2605150339231952`
+ * are the same PayNow id. A bare 15–19 digit string stays a single alias so a
+ * card number is never treated as that prefix.
+ */
+export function referenceAliases(reference: string): string[] {
+  const compact = reference.replace(/[\s-]/g, "").toUpperCase();
+  if (!compact) return [];
+  const aliases = [compact];
+  const prefixed = /^[A-Z]{2,6}(\d{12,22})$/.exec(compact);
+  if (prefixed?.[1]) aliases.push(prefixed[1]);
+  return aliases;
+}
+
+/** 12–22 digits and nothing else. These are not strong ids on their own. */
+export function isBareDigitReference(reference: string | null | undefined): boolean {
+  const compact = reference?.replace(/[\s-]/g, "") ?? "";
+  return /^\d{12,22}$/.test(compact);
+}
+
+/**
+ * The model often returns only the digits of a PayNow id. When the statement
+ * line prints the letter prefix in front of those digits, that is the real id.
+ */
+export function recoverPrefixedReference(
+  ref: string | null | undefined,
+  rawDescription: string | null | undefined,
+): string | undefined {
+  const bare = ref?.replace(/[\s-]/g, "") ?? "";
+  if (!/^\d{12,22}$/.test(bare) || !rawDescription) return undefined;
+  const match = new RegExp(`(?:^|[^A-Za-z0-9])([A-Za-z]{2,6})${bare}(?![0-9])`, "i").exec(
+    rawDescription,
+  );
+  return match?.[1] ? `${match[1].toUpperCase()}${bare}` : undefined;
+}
+
+/**
  * Line signature used with occurrence_index for unique ledger keys.
  * Stable across AI whitespace/case variance; occurrence keeps N identical lines.
  */

@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { createPortal } from "react-dom";
-import { CategoryTransactionsModal } from "@/components/category-transactions-modal";
+import { CategoryTransactionsModal, categoryTransactionsUrl } from "@/components/category-transactions-modal";
 import { analyticsCategoryGlow } from "@/lib/analytics-category-colors";
 import { chartMutedClass } from "@/lib/chart-ui";
 import { cn } from "@/lib/utils";
@@ -21,6 +21,8 @@ interface SpendingChartProps {
   amountMin?: number;
   /** Inclusive ABS amount ceiling (matches chart size slider). */
   amountMax?: number;
+  dateFrom?: string;
+  dateTo?: string;
 }
 
 export function SpendingChart({
@@ -29,6 +31,8 @@ export function SpendingChart({
   maxAmount,
   amountMin,
   amountMax,
+  dateFrom,
+  dateTo,
 }: SpendingChartProps) {
   const max = maxAmount ?? Math.max(...bars.map((b) => Math.abs(b.amount)), 1);
   const totalAbs = useMemo(
@@ -65,6 +69,17 @@ export function SpendingChart({
               key={`${bar.label}-${i}`}
               className="group cursor-pointer"
               onClick={() => setCategoryModal(bar.label)}
+              data-prefetch={categoryTransactionsUrl(
+                {
+                  mode: "category",
+                  name: bar.label,
+                  level: "category",
+                  ...(dateFrom && dateTo ? { dateFrom, dateTo } : {}),
+                },
+                currency,
+                amountMin,
+                amountMax,
+              )}
             >
               <div className="mb-1 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
                 <span className="flex min-w-0 items-start gap-2">
@@ -112,7 +127,12 @@ export function SpendingChart({
         typeof document !== "undefined" &&
         createPortal(
           <CategoryTransactionsModal
-            filter={{ mode: "category", name: categoryModal, level: "category" }}
+            filter={{
+              mode: "category",
+              name: categoryModal,
+              level: "category",
+              ...(dateFrom && dateTo ? { dateFrom, dateTo } : {}),
+            }}
             currency={currency}
             minAmount={amountMin}
             maxAmount={amountMax}

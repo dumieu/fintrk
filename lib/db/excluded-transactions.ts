@@ -75,6 +75,22 @@ export function spendingIntelligenceOnlySql() {
   `;
 }
 
+/**
+ * Net money that left for one spend group.
+ * Charges are negative and refunds in the same group are positive, so a refund
+ * reduces the total. SUM(ABS(amount)) counts the refund as extra spend, and the
+ * chart then no longer matches the net of those transactions.
+ * A negative result is a net refund and is not a spend bar.
+ */
+export function netOutflowSumSql() {
+  return sql`ROUND(-SUM(CAST(${transactions.baseAmount} AS numeric)), 2)`;
+}
+
+/** Net money that arrived. Income rows are already positive. */
+export function netInflowSumSql() {
+  return sql`ROUND(COALESCE(SUM(CAST(${transactions.baseAmount} AS numeric)), 0), 2)`;
+}
+
 /** Outflow-side Spending Intelligence rows (expenses / spend charts). */
 export function spendingIntelligenceOutflowSql() {
   return sql`

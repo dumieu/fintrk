@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type {
   DiscretionaryBucket,
@@ -11,10 +11,12 @@ import { CategoryTransactionsModal } from "@/components/category-transactions-mo
 import { chartMutedClass } from "@/lib/chart-ui";
 import {
   analyticsChartFiltersToSearchParams,
+  analyticsWindowDates,
   type AnalyticsChartFilters,
   DEFAULT_ANALYTICS_CHART_FILTERS,
   ANALYTICS_TXN_SIZE_OPEN,
 } from "@/lib/analytics/workspace-filters";
+import { FINTRK_TRANSACTIONS_CHANGED } from "@/lib/notify-transactions-changed";
 import { cn } from "@/lib/utils";
 
 function compactK(n: number): string {
@@ -34,25 +36,40 @@ export function DiscretionaryBreakdown({
   const [error, setError] = useState<string | null>(null);
   const [leafModal, setLeafModal] = useState<string | null>(null);
   const filterKey = analyticsChartFiltersToSearchParams(filters).toString();
+  const [refreshTick, setRefreshTick] = useState(0);
+  const backgroundRef = useRef(false);
+
+  useEffect(() => {
+    const onChanged = () => {
+      backgroundRef.current = true;
+      setRefreshTick((n) => n + 1);
+    };
+    window.addEventListener(FINTRK_TRANSACTIONS_CHANGED, onChanged);
+    return () => window.removeEventListener(FINTRK_TRANSACTIONS_CHANGED, onChanged);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
+    const background = backgroundRef.current;
+    backgroundRef.current = false;
+    if (!background) setLoading(true);
     const params = analyticsChartFiltersToSearchParams(filters);
-    fetch(`/api/analytics/discretionary?${params}`)
+    fetch(`/api/analytics/discretionary?${params}`, { cache: "no-store" })
       .then((r) => r.json())
       .then((j: DiscretionaryResponse | { error: string }) => {
         if (cancelled) return;
         if ("error" in j) {
-          setError(j.error);
-          setData(null);
+          if (!background) {
+            setError(j.error);
+            setData(null);
+          }
         } else {
           setData(j);
           setError(null);
         }
       })
       .catch(() => {
-        if (cancelled) return;
+        if (cancelled || background) return;
         setError("Network error");
       })
       .finally(() => {
@@ -63,7 +80,7 @@ export function DiscretionaryBreakdown({
     };
     // filterKey captures all filter fields used in the request
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterKey]);
+  }, [filterKey, refreshTick]);
 
   if (loading && !data) {
     return (
@@ -108,7 +125,7 @@ export function DiscretionaryBreakdown({
         typeof document !== "undefined" &&
         createPortal(
           <CategoryTransactionsModal
-            filter={{ mode: "category", name: leafModal, level: "subcategory" }}
+            filter={{ mode: "category", name: leafModal, level: "subcategory", ...analyticsWindowDates(filters) }}
             currency={data.primaryCurrency}
             minAmount={filters.minAmount > 0 ? filters.minAmount : undefined}
             maxAmount={

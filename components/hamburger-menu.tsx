@@ -26,6 +26,8 @@ import {
 } from "lucide-react";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { FintrkShortLogo } from "@/components/fintrk-short-logo";
+import { DashboardUserMenu } from "@/components/dashboard-user-menu";
+import { SignOutControl } from "@/components/sign-out-control";
 
 const ACCENT_HEX = "#0BC18D";
 
@@ -171,7 +173,12 @@ export function HamburgerMenu({ sessionActive = false }: { sessionActive?: boole
           </ul>
         </nav>
 
-        {!sessionActive ? (
+        {sessionActive ? (
+          <div className="mt-auto flex shrink-0 items-center justify-between gap-3 border-t border-border px-4 py-3">
+            <SignOutControl variant="header" onClick={() => setSheetOpen(false)} />
+            <DashboardUserMenu />
+          </div>
+        ) : (
           <div className="mt-auto shrink-0 border-t border-border px-3 py-3">
             <SheetClose
               nativeButton={false}
@@ -186,7 +193,7 @@ export function HamburgerMenu({ sessionActive = false }: { sessionActive?: boole
               }
             />
           </div>
-        ) : null}
+        )}
       </SheetContent>
     </Sheet>
   );

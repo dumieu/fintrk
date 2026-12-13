@@ -1,4 +1,10 @@
-import { buildDedupeSignature, isStrongReferenceId, normalizeBaseAmount } from "../txn-dedupe";
+import {
+  buildDedupeSignature,
+  isBareDigitReference,
+  isStrongReferenceId,
+  normalizeBaseAmount,
+  referenceAliases,
+} from "../txn-dedupe";
 import { sameStatementLine } from "./descriptor";
 
 /**
@@ -43,7 +49,9 @@ export type ReconcileResult = {
 };
 
 export function referenceIdentity(reference: string, signedAmount: number | string): string {
-  return `${reference}\u0000${normalizeBaseAmount(signedAmount)}`;
+  const aliases = referenceAliases(reference);
+  const key = aliases.length > 1 ? aliases[aliases.length - 1]! : (aliases[0] ?? reference.trim());
+  return `${key}\u0000${normalizeBaseAmount(signedAmount)}`;
 }
 
 function bucketKey(postedDate: string, amount: number | string): string {
@@ -54,11 +62,17 @@ export function reconcileLines(input: {
   incoming: IncomingLine[];
   /** Rows and tombstones on the SAME account, covering the incoming dates. */
   ledger: LedgerLine[];
-  /** `referenceIdentity` keys already stored anywhere for this user. */
+  /** `referenceIdentity` keys of strong or letter-prefixed references. */
   knownReferenceKeys?: ReadonlySet<string>;
+  /**
+   * `referenceIdentity` keys of bare 12–22 digit references. A PayNow id
+   * printed as digits only. Not used to collapse two card numbers.
+   */
+  knownBareDigitKeys?: ReadonlySet<string>;
 }): ReconcileResult {
   const { incoming, ledger } = input;
   const knownRefs = input.knownReferenceKeys ?? new Set<string>();
+  const knownBare = input.knownBareDigitKeys ?? new Set<string>();
 
   const signatures = incoming.map((l) =>
     buildDedupeSignature(l.postedDate, l.amount, l.description),
@@ -69,11 +83,20 @@ export function reconcileLines(input: {
   //    transaction, whatever the date column or description wording says.
   const seenRefs = new Set<string>();
   for (let i = 0; i < incoming.length; i++) {
-    const ref = incoming[i]!.reference;
-    if (!ref || !isStrongReferenceId(ref)) continue;
+    const ref = incoming[i]!.reference?.trim();
+    if (!ref) continue;
     const key = referenceIdentity(ref, incoming[i]!.amount);
-    if (knownRefs.has(key) || seenRefs.has(key)) verdicts[i] = "duplicate";
-    else seenRefs.add(key);
+    const strong = isStrongReferenceId(ref) || referenceAliases(ref).length > 1;
+    if (strong) {
+      if (knownRefs.has(key) || knownBare.has(key) || seenRefs.has(key)) verdicts[i] = "duplicate";
+      else seenRefs.add(key);
+      continue;
+    }
+    // Digits-only PayNow id: the same payment as a stored PIB… id. Two bare
+    // card numbers with the same amount stay two rows.
+    if (isBareDigitReference(ref) && (knownRefs.has(key) || seenRefs.has(key))) {
+      verdicts[i] = "duplicate";
+    }
   }
 
   // 2. Same date and amount: pair off lines that print the same description.

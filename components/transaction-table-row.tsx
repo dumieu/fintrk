@@ -1,14 +1,15 @@
 "use client";
 
+import type { CSSProperties, MouseEvent } from "react";
 import { motion } from "framer-motion";
 import { AlertTriangle } from "lucide-react";
+import { useCategoryPalette } from "@/lib/user-categories-store";
 import { IgnoreTransactionButton } from "@/components/ignore-transaction-button";
 import { TransactionGeminiHintButton } from "@/components/transaction-gemini-hint";
 import { TransactionInsightHover } from "@/components/transaction-insight-hover";
 import { TransactionCategoryIcon } from "@/components/transaction-category-icon";
 import {
   CategoryCellEditor,
-  DoubleChargeSuspectBadge,
   FlagsCell,
   MerchantNameEditor,
   TRANSACTION_TABLE_ROW_GRID,
@@ -17,7 +18,7 @@ import {
   type TransactionRowData,
   type TransactionTableUserCategory,
 } from "@/components/transaction-table-cells";
-import { formatCurrency, formatDate } from "@/lib/format";
+import { formatCurrency, formatDate, formatForeignCharge } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 const AMOUNT_GRAY = "#9AA1AB";
@@ -47,15 +48,17 @@ export function TransactionTableRow({
   onSavedNote,
   onToggleWarning,
   onIgnored,
-  onReviewDoubleCharge,
+  onContextMenu,
   animate = true,
+  amountScale,
 }: {
   txn: TransactionRowData;
   rowIndex?: number;
   userCategories: TransactionTableUserCategory[];
   allLabels: string[];
   selected: boolean;
-  onToggleSelect: () => void;
+  /** `shiftKey` is true when the user shift-clicked to select a range. */
+  onToggleSelect: (shiftKey: boolean) => void;
   onSavedMerchantName: (
     id: string,
     newName: string | null,
@@ -89,24 +92,57 @@ export function TransactionTableRow({
     transactionId: string;
     nameKey: string;
   }) => void;
-  onReviewDoubleCharge?: (merchantKey: string, displayName: string) => void;
+  /** Right-click opens the same-merchant / label / category filter menu. */
+  onContextMenu?: (event: MouseEvent<HTMLElement>) => void;
   animate?: boolean;
+  /** Amount that fills the size bar under the amount. Omit to hide the bar. */
+  amountScale?: number;
 }) {
+  const palette = useCategoryPalette();
+  const accent = palette.sub(txn.categoryName, txn.subcategoryName);
   const amt = parseFloat(txn.baseAmount);
   const isPositive = amt > 0;
   const isNegative = amt < 0;
-  const hasFx = !!txn.foreignCurrency;
-  const spreadBps = txn.implicitFxSpreadBps ? parseFloat(txn.implicitFxSpreadBps) : 0;
+  const foreignCode = txn.foreignCurrency?.trim().toUpperCase() ?? "";
+  const foreignValue = txn.foreignAmount ? parseFloat(txn.foreignAmount) : NaN;
+  const hasFx =
+    foreignCode.length === 3 &&
+    foreignCode !== txn.baseCurrency.toUpperCase() &&
+    Number.isFinite(foreignValue) &&
+    foreignValue !== 0;
+  const foreignLabel = hasFx ? formatForeignCharge(foreignValue, foreignCode) : null;
+  const rate = txn.implicitFxRate ? parseFloat(txn.implicitFxRate) : NaN;
+  const amountTitle = foreignLabel
+    ? `Charged ${foreignLabel}. Settled ${formatCurrency(Math.abs(amt), txn.baseCurrency)}.${
+        Number.isFinite(rate) ? ` Rate ${rate.toFixed(4)} ${txn.baseCurrency} per ${foreignCode}.` : ""
+      }`
+    : undefined;
+
+  const sizeShare =
+    amountScale && amountScale > 0 && amt !== 0
+      ? Math.max(0.04, Math.sqrt(Math.min(1, Math.abs(amt) / amountScale)))
+      : 0;
+
+  const rowProps = {
+    "data-txn-row": true,
+    "data-txn-id": txn.id,
+    "data-selected": selected,
+    tabIndex: -1,
+    style: { "--cc": accent } as CSSProperties,
+    onContextMenu: (event: MouseEvent<HTMLElement>) => {
+      if (!onContextMenu) return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (target?.closest("input, textarea, select, button, a, [contenteditable='true']")) return;
+      event.preventDefault();
+      onContextMenu(event);
+    },
+  };
 
   const rowClassName = cn(
-    "relative grid grid-cols-[auto_1fr] gap-1.5 border border-transparent px-2.5 py-1 pr-16 transition-colors hover:bg-chart-muted sm:justify-items-stretch sm:gap-2 sm:px-4 sm:py-1 sm:pr-4",
+    "tx-row grid grid-cols-[auto_1fr] gap-1.5 border border-transparent px-2.5 py-1 pr-16 transition-colors sm:justify-items-stretch sm:gap-2 sm:px-4 sm:py-1 sm:pr-4",
     TRANSACTION_TABLE_ROW_GRID,
     txn.warningFlag &&
       "border-dotted border-[#ECAA0B]/80 bg-[#ECAA0B]/[0.035] shadow-[inset_0_0_0_1px_rgba(236,170,11,0.12)]",
-    txn.doubleChargeSuspect?.verdict === "strong" &&
-      "border-dotted border-[#FF6F69]/70 bg-[#FF6F69]/[0.04] shadow-[inset_0_0_0_1px_rgba(255,111,105,0.14)]",
-    txn.doubleChargeSuspect?.verdict === "likely_benign" &&
-      "border-dotted border-[#AD74FF]/45 bg-[#AD74FF]/[0.035]",
   );
 
   const content = (
@@ -125,12 +161,6 @@ export function TransactionTableRow({
             <div className="min-w-0 flex-1">
               <MerchantNameEditor txn={txn} onSaved={onSavedMerchantName} />
             </div>
-            {txn.doubleChargeSuspect ? (
-              <DoubleChargeSuspectBadge
-                suspect={txn.doubleChargeSuspect}
-                onReviewStrong={onReviewDoubleCharge}
-              />
-            ) : null}
           </div>
           <div className="mt-0.5 flex items-start gap-2 text-[12px] text-muted-foreground sm:hidden">
             <TransactionCategoryIcon
@@ -141,7 +171,7 @@ export function TransactionTableRow({
             />
             <span className="min-w-0 flex-1 truncate">
               {txn.subcategoryName
-                ? `${txn.categoryName ?? "—"} · ${txn.subcategoryName}`
+                ? `${txn.categoryName ?? "Uncategorized"} · ${txn.subcategoryName}`
                 : (txn.categoryName ?? "Uncategorized")}
             </span>
           </div>
@@ -160,11 +190,14 @@ export function TransactionTableRow({
       <div className="hidden min-w-0 sm:flex sm:h-full sm:w-full sm:items-center sm:justify-start">
         <CategoryCellEditor txn={txn} userCategories={userCategories} onSaved={onSavedCategory} />
       </div>
-      <div className="flex min-h-0 w-full min-w-0 max-w-full items-baseline gap-1 overflow-hidden whitespace-nowrap text-left sm:h-full">
+      <div
+        className="flex min-h-0 w-full min-w-0 max-w-full flex-col items-start justify-center gap-0.5 text-left sm:h-full"
+        title={amountTitle}
+      >
         <span
           className={cn(
-            "shrink-0 text-xs font-bold tabular-nums",
-            isNegative && "text-[#FCA5A5]",
+            "whitespace-nowrap text-xs font-bold tabular-nums",
+            isNegative && "text-[#E5484D] dark:text-[#FCA5A5]",
             !isPositive && !isNegative && "text-muted-foreground",
           )}
           style={isPositive ? { color: positiveAmountColor(amt) } : undefined}
@@ -172,14 +205,19 @@ export function TransactionTableRow({
           {isPositive ? "+" : isNegative ? "−" : ""}
           {formatCurrency(Math.abs(amt), txn.baseCurrency)}
         </span>
-        {hasFx && txn.foreignAmount && (
-          <span className="min-w-0 truncate text-[9px] text-[#AD74FF]/70 tabular-nums">
-            {formatCurrency(Math.abs(parseFloat(txn.foreignAmount)), txn.foreignCurrency!)}
-            {spreadBps > 50 && (
-              <span className="ml-1 text-[#FF6F69]">+{(spreadBps / 100).toFixed(1)}%</span>
-            )}
+        {foreignLabel && (
+          <span className="whitespace-nowrap text-[10px] font-medium leading-none tabular-nums text-[#AD74FF]">
+            {foreignLabel}
           </span>
         )}
+        {sizeShare > 0 ? (
+          <span className="block h-[2px] w-full max-w-[7.5rem] overflow-hidden rounded-full bg-foreground/[0.06]" aria-hidden>
+            <span
+              className="tx-amount-bar block"
+              style={{ width: `${(sizeShare * 100).toFixed(1)}%`, "--cc": isPositive ? "#34D399" : accent } as CSSProperties}
+            />
+          </span>
+        ) : null}
       </div>
       <FlagsCell countryIso={txn.countryIso} isRecurring={txn.isRecurring} hasFx={hasFx} />
       <div className="col-span-2 flex min-h-0 items-center sm:col-span-1 sm:h-full">
@@ -195,9 +233,10 @@ export function TransactionTableRow({
         <input
           type="checkbox"
           checked={selected}
-          onChange={onToggleSelect}
+          onChange={() => undefined}
+          onClick={(e) => onToggleSelect(e.shiftKey)}
           aria-label={`Select transaction ${txn.merchantName ?? txn.rawDescription}`}
-          className="h-3.5 w-3.5 cursor-pointer rounded border-chart-border bg-chart-muted text-[#0BC18D] focus:ring-1 focus:ring-[#0BC18D]/50"
+          className="tx-check h-3.5 w-3.5 cursor-pointer"
         />
         <button
           type="button"
@@ -210,7 +249,7 @@ export function TransactionTableRow({
               ? "bg-[#ECAA0B]/15 text-[#ECAA0B] shadow-[0_0_14px_rgba(236,170,11,0.45)]"
               : "text-muted-foreground/50 hover:bg-[#ECAA0B]/10 hover:text-[#ECAA0B]/75",
           )}
-          title={txn.warningFlag ? "Warning on — click to turn off" : "Warning off — click to turn on"}
+          title={txn.warningFlag ? "Warning on. Click to turn it off." : "Warning off. Click to turn it on."}
         >
           <AlertTriangle
             className={cn(
@@ -233,7 +272,11 @@ export function TransactionTableRow({
   );
 
   if (!animate) {
-    return <div className={rowClassName}>{content}</div>;
+    return (
+      <div className={rowClassName} {...rowProps}>
+        {content}
+      </div>
+    );
   }
 
   return (
@@ -242,6 +285,7 @@ export function TransactionTableRow({
       animate={{ opacity: 1 }}
       transition={{ delay: Math.min(rowIndex, 24) * 0.015 }}
       className={rowClassName}
+      {...rowProps}
     >
       {content}
     </motion.div>

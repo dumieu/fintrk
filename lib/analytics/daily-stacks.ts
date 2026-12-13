@@ -2,10 +2,8 @@ import "server-only";
 
 import { and, eq, sql } from "drizzle-orm";
 
-import {
-  analyticsCategoryColor,
-  buildSubcategoryDrilldownColors,
-} from "@/lib/analytics-category-colors";
+import { analyticsCategoryColor } from "@/lib/analytics-category-colors";
+import { loadCategoryPalette } from "@/lib/category-palette-server";
 import {
   categoryRollupLabelSql,
   leafCategory,
@@ -14,6 +12,7 @@ import {
 import {
   excludeCardPaymentsSql,
   excludeIgnoredSql,
+  netOutflowSumSql,
   primaryCurrencyOnlySql,
   spendingIntelligenceInflowSql,
   spendingIntelligenceOutflowSql,
@@ -25,6 +24,8 @@ import {
   niceTxnSizeCeiling,
   type AmountRangeFilter,
 } from "@/lib/analytics/amount-range";
+import type { TaxonomyPick } from "@/lib/analytics/taxonomy-filter";
+import { taxonomyParts } from "@/lib/analytics/taxonomy-sql";
 
 export type DailyStackSegment = {
   name: string;
@@ -105,8 +106,10 @@ export async function buildDailyStacks(
   days: number,
   drillCategory: string | null,
   amountRange: AmountRangeFilter = { min: null, max: null },
+  taxonomy: TaxonomyPick | null = null,
 ): Promise<DailyStacksResponse> {
   const amountParts = amountRangeSqlParts(amountRange);
+  const taxParts = taxonomyParts(userId, taxonomy);
   const primaryCurrencyRows = await resilientQuery(() =>
     db
       .select({ primaryCurrency: accounts.primaryCurrency })
@@ -156,7 +159,7 @@ export async function buildDailyStacks(
             .select({
               day: sql<string>`to_char(${transactions.postedDate}::date, 'YYYY-MM-DD')`,
               subcategory: leafCategory.name,
-              total: sql<string>`SUM(ABS(CAST(${transactions.baseAmount} AS numeric)))`,
+              total: sql<string>`${netOutflowSumSql()}`,
               count: sql<number>`COUNT(*)::int`,
             })
             .from(transactions)
@@ -182,6 +185,7 @@ export async function buildDailyStacks(
                 sql`${transactions.postedDate}::date <= ${endDate}::date`,
                 sql`${categoryRollupLabelSql} = ${drillCategory}`,
                 ...amountParts,
+                ...taxParts,
               ),
             )
             .groupBy(sql`${transactions.postedDate}::date`, leafCategory.id, leafCategory.name),
@@ -191,7 +195,7 @@ export async function buildDailyStacks(
             .select({
               day: sql<string>`to_char(${transactions.postedDate}::date, 'YYYY-MM-DD')`,
               category: categoryRollupLabelSql,
-              total: sql<string>`SUM(ABS(CAST(${transactions.baseAmount} AS numeric)))`,
+              total: sql<string>`${netOutflowSumSql()}`,
               count: sql<number>`COUNT(*)::int`,
             })
             .from(transactions)
@@ -216,6 +220,7 @@ export async function buildDailyStacks(
                 sql`${transactions.postedDate}::date >= ${startDate}::date`,
                 sql`${transactions.postedDate}::date <= ${endDate}::date`,
                 ...amountParts,
+                ...taxParts,
               ),
             )
             .groupBy(sql`${transactions.postedDate}::date`, categoryRollupLabelSql),
@@ -255,7 +260,7 @@ export async function buildDailyStacks(
             .select({
               day: sql<string>`to_char(${transactions.postedDate}::date, 'YYYY-MM-DD')`,
               type: userCategories.subcategoryType,
-              total: sql<string>`SUM(ABS(CAST(${transactions.baseAmount} AS numeric)))`,
+              total: sql<string>`${netOutflowSumSql()}`,
               count: sql<number>`COUNT(*)::int`,
             })
             .from(transactions)
@@ -277,6 +282,7 @@ export async function buildDailyStacks(
                 sql`${transactions.postedDate}::date >= ${startDate}::date`,
                 sql`${transactions.postedDate}::date <= ${endDate}::date`,
                 ...amountParts,
+                ...taxParts,
               ),
             )
             .groupBy(sql`${transactions.postedDate}::date`, userCategories.subcategoryType),
@@ -308,19 +314,17 @@ export async function buildDailyStacks(
       : (("category" in r ? r.category : null) ?? "Uncategorized");
     const amount = parseFloat(r.total ?? "0");
     const count = r.count ?? 0;
-    if (!day || !c) continue;
+    if (!day || !c || !Number.isFinite(amount) || amount === 0) continue;
     if (!byDay.has(day)) byDay.set(day, new Map());
     byDay.get(day)!.set(c, { amount, count });
-    totalByCat.set(c, (totalByCat.get(c) ?? 0) + amount);
+    if (amount > 0) totalByCat.set(c, (totalByCat.get(c) ?? 0) + amount);
   }
 
-  const grandTotal = Array.from(totalByCat.values()).reduce((a, b) => a + b, 0);
-  const subcategoryColors = drillCategory
-    ? buildSubcategoryDrilldownColors(drillCategory, totalByCat, dayKeys.length)
-    : null;
+  const grandTotal = Array.from(totalByCat.values()).reduce((a, b) => a + (b > 0 ? b : 0), 0);
+  const palette = drillCategory ? await loadCategoryPalette(userId) : null;
 
   const colorForSegment = (name: string) => {
-    if (subcategoryColors) return subcategoryColors.get(name) ?? analyticsCategoryColor(drillCategory!);
+    if (palette && drillCategory) return palette.sub(drillCategory, name);
     return analyticsCategoryColor(name);
   };
 
@@ -331,6 +335,7 @@ export async function buildDailyStacks(
       total: Math.round(total * 100) / 100,
       share: grandTotal > 0 ? Math.round((total / grandTotal) * 10000) / 100 : 0,
     }))
+    .filter((c) => c.total > 0)
     .sort((a, b) => b.total - a.total);
 
   let maxStack = 0;
@@ -347,7 +352,7 @@ export async function buildDailyStacks(
         count: v.count,
       }))
       .sort((a, b) => b.amount - a.amount);
-    const total = segments.reduce((a, b) => a + b.amount, 0);
+    const total = segments.reduce((a, b) => a + (b.amount > 0 ? b.amount : 0), 0);
     if (total > maxStack) maxStack = total;
     return { month: dk, total: Math.round(total * 100) / 100, segments };
   });
@@ -377,6 +382,7 @@ export async function buildDailyStacks(
     if (!t || !DISC_TYPE_ORDER.includes(t)) continue;
     const amount = parseFloat(r.total ?? "0");
     const count = r.count ?? 0;
+    if (!Number.isFinite(amount) || amount === 0) continue;
     if (!discByDay.has(r.day)) discByDay.set(r.day, new Map());
     const prev = discByDay.get(r.day)!.get(t);
     if (prev) {
@@ -385,9 +391,9 @@ export async function buildDailyStacks(
     } else {
       discByDay.get(r.day)!.set(t, { amount, count });
     }
-    discTotalByType.set(t, (discTotalByType.get(t) ?? 0) + amount);
+    if (amount > 0) discTotalByType.set(t, (discTotalByType.get(t) ?? 0) + amount);
   }
-  const discGrand = Array.from(discTotalByType.values()).reduce((a, b) => a + b, 0);
+  const discGrand = Array.from(discTotalByType.values()).reduce((a, b) => a + (b > 0 ? b : 0), 0);
   const discretionaryCategories = DISC_TYPE_ORDER.map((t) => {
     const total = discTotalByType.get(t) ?? 0;
     return {
@@ -412,7 +418,7 @@ export async function buildDailyStacks(
         count: v.count,
       };
     });
-    const total = Math.round(segments.reduce((a, b) => a + b.amount, 0) * 100) / 100;
+    const total = Math.round(segments.reduce((a, b) => a + (b.amount > 0 ? b.amount : 0), 0) * 100) / 100;
     return { month: dk, total, segments };
   });
 

@@ -252,7 +252,7 @@ export function QuickNoteRichEditor({
           contentEditable
           suppressContentEditableWarning
           data-placeholder="Start writing…"
-          className="quick-note-body quick-note-editor relative min-h-[calc(70vh-10rem)] w-full px-5 py-4 text-[16px] leading-[1.65] text-[#2a2210] outline-none sm:px-8 sm:py-6"
+          className="quick-note-body quick-note-editor relative min-h-full w-full px-5 py-4 text-[16px] leading-[1.65] text-[#2a2210] outline-none sm:px-6 sm:py-5"
           onInput={emit}
           onBlur={emit}
           onKeyUp={() => {

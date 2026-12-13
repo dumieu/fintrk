@@ -16,6 +16,10 @@ export type AccountMeta = {
   statement_period_start: string | null;
   statement_period_end: string | null;
   masked_last_four: string | null;
+  /** The document is a month-to-date view, not a closed statement. */
+  interim?: boolean;
+  /** The "as of" date printed on a month-to-date view. */
+  as_of?: string | null;
 };
 
 function normInstitution(s: string | null | undefined): string {

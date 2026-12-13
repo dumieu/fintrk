@@ -1,14 +1,16 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { SpendingChart } from "@/components/spending-chart";
 import { chartMutedClass } from "@/lib/chart-ui";
 import {
   analyticsChartFiltersToSearchParams,
+  analyticsWindowDates,
   type AnalyticsChartFilters,
   DEFAULT_ANALYTICS_CHART_FILTERS,
   ANALYTICS_TXN_SIZE_OPEN,
 } from "@/lib/analytics/workspace-filters";
+import { FINTRK_TRANSACTIONS_CHANGED } from "@/lib/notify-transactions-changed";
 import { cn } from "@/lib/utils";
 
 type Bar = { label: string; amount: number; color: string };
@@ -26,18 +28,33 @@ export function InsightsCategoryBreakdown({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const filterKey = analyticsChartFiltersToSearchParams(filters).toString();
+  const [refreshTick, setRefreshTick] = useState(0);
+  const backgroundRef = useRef(false);
+
+  useEffect(() => {
+    const onChanged = () => {
+      backgroundRef.current = true;
+      setRefreshTick((n) => n + 1);
+    };
+    window.addEventListener(FINTRK_TRANSACTIONS_CHANGED, onChanged);
+    return () => window.removeEventListener(FINTRK_TRANSACTIONS_CHANGED, onChanged);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
+    const background = backgroundRef.current;
+    backgroundRef.current = false;
+    if (!background) setLoading(true);
     const params = analyticsChartFiltersToSearchParams(filters);
-    fetch(`/api/analytics/category-breakdown?${params}`)
+    fetch(`/api/analytics/category-breakdown?${params}`, { cache: "no-store" })
       .then((r) => r.json())
       .then((j) => {
         if (cancelled) return;
         if (j.error) {
-          setError(typeof j.error === "string" ? j.error : "Failed to load");
-          setBars([]);
+          if (!background) {
+            setError(typeof j.error === "string" ? j.error : "Failed to load");
+            setBars([]);
+          }
           return;
         }
         setError(null);
@@ -45,10 +62,9 @@ export function InsightsCategoryBreakdown({
         if (typeof j.primaryCurrency === "string") setCurrency(j.primaryCurrency);
       })
       .catch(() => {
-        if (!cancelled) {
-          setError("Network error");
-          setBars([]);
-        }
+        if (cancelled || background) return;
+        setError("Network error");
+        setBars([]);
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -57,7 +73,7 @@ export function InsightsCategoryBreakdown({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterKey]);
+  }, [filterKey, refreshTick]);
 
   if (loading && bars.length === 0) {
     return (
@@ -89,6 +105,8 @@ export function InsightsCategoryBreakdown({
       amountMax={
         filters.maxAmount < ANALYTICS_TXN_SIZE_OPEN ? filters.maxAmount : undefined
       }
+      dateFrom={analyticsWindowDates(filters).dateFrom}
+      dateTo={analyticsWindowDates(filters).dateTo}
     />
   );
 }

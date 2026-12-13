@@ -5,6 +5,8 @@ import type { MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { motion } from "framer-motion";
 import { sankeyTheme, useChartSurface } from "@/lib/chart-ui";
+import type { CategoryPalette } from "@/lib/category-palette";
+import { useCategoryPalette } from "@/lib/user-categories-store";
 /** Integer-only currency formatter (no decimals anywhere on this page). */
 function fmtInt(amount: number, currency: string, locale = "en-US"): string {
   const n = Math.round(amount);
@@ -123,32 +125,6 @@ const INFLOW_GREENS = [
   "#84E1A8",
   "#0EA572",
 ];
-
-const FLOW_PALETTE = [
-  "#0BC18D",
-  "#2CA2FF",
-  "#AD74FF",
-  "#ECAA0B",
-  "#FF6F69",
-  "#34D399",
-  "#F472B6",
-  "#60A5FA",
-  "#FBBF24",
-  "#22D3EE",
-  "#A78BFA",
-  "#F87171",
-  "#10B981",
-  "#FB923C",
-  "#818CF8",
-  "#E879F9",
-];
-
-function colorForCategory(name: string, hint: string | null, fallback: string): string {
-  if (hint && /^#[0-9a-f]{6}$/i.test(hint)) return hint;
-  let h = 0;
-  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
-  return FLOW_PALETTE[h % FLOW_PALETTE.length] ?? fallback;
-}
 
 /* ───────────────────────────  LAYOUT  ──────────────────────────────── */
 
@@ -339,6 +315,7 @@ function buildLayout(
   data: CashflowSankeyData,
   height: number,
   targetWidth: number = BASE_W,
+  palette: CategoryPalette,
 ): SankeyLayout {
   const { colX, width: layoutWidth, padLeft, padRight } = computeColX(targetWidth);
   const nodes: LayoutNode[] = [];
@@ -560,7 +537,8 @@ function buildLayout(
       }),
     );
     for (const cat of cats) {
-      const color = colorForCategory(cat.name, cat.color, parentColor);
+      // The app-wide category color; a rolled-up "Other (n)" keeps the flow color.
+      const color = /^Other \(/.test(cat.name) ? parentColor : palette.category(cat.name);
       c3Infos.push({ flow: flowSlice.flow as "outflow" | "savings", parent: cat, color });
     }
   }
@@ -621,7 +599,7 @@ function buildLayout(
       id: `sub:${info.catNodeId}:${info.sub.name}:${i}`,
       col: 6,
       name: info.sub.name,
-      color: info.catColor,
+      color: isOther || info.sub.name === parentName ? info.catColor : palette.sub(parentName, info.sub.name),
       value: info.sub.value,
       count: info.sub.count,
       level: "sub",
@@ -855,7 +833,12 @@ function buildLayout(
     const items = subs
       .filter((s) => s.value > 0)
       .sort((a, b) => b.value - a.value)
-      .map((s) => ({ name: s.name, value: s.value, count: s.count, color: info.color }));
+      .map((s) => ({
+        name: s.name,
+        value: s.value,
+        count: s.count,
+        color: /^Other \(/.test(info.parent.name) ? info.color : palette.sub(info.parent.name, s.name),
+      }));
     if (items.length > 0) {
       node.breakdown = items;
       node.breakdownKind = "Subcategories";
@@ -938,9 +921,10 @@ export function CashflowSankey({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const palette = useCategoryPalette();
   const layout = useMemo(
-    () => buildLayout(data, height, measuredWidth),
-    [data, height, measuredWidth],
+    () => buildLayout(data, height, measuredWidth, palette),
+    [data, height, measuredWidth, palette],
   );
   const [hoverNodeId, setHoverNodeId] = useState<string | null>(null);
   const [hoverLinkId, setHoverLinkId] = useState<string | null>(null);

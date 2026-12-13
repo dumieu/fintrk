@@ -6,6 +6,7 @@
  * groupings recompute automatically without any backend call.
  */
 
+import { categoryBaseColor, DEFAULT_CATEGORY_PALETTE } from "@/lib/category-palette";
 import type {
   DemoCategory,
   DemoSnapshot,
@@ -200,7 +201,7 @@ export function topCategories(snap: DemoSnapshot, monthsBack = 1): CategoryBucke
     const existing = cats.get(parent.id) ?? {
       categoryId: parent.id,
       name: parent.name,
-      color: parent.color ?? "#888",
+      color: categoryBaseColor(parent.name),
       total: 0,
       count: 0,
       flowType: parent.flow_type,
@@ -326,7 +327,7 @@ export function categoryPicker(snap: DemoSnapshot): PickerCategory[] {
         id: c.id,
         name: c.name,
         parentName: parent?.name ?? "Other",
-        color: c.color ?? parent?.color ?? "#888",
+        color: parent ? DEFAULT_CATEGORY_PALETTE.sub(parent.name, c.name) : categoryBaseColor(c.name),
       };
     })
     .sort((a, b) => a.parentName.localeCompare(b.parentName) || a.name.localeCompare(b.name));

@@ -3,6 +3,13 @@ import { z } from "zod";
 export const transactionFiltersSchema = z.object({
   accountId: z.string().uuid().optional(),
   categoryId: z.coerce.number().int().optional(),
+  /** A top-level category id: matches the category itself and every subcategory under it. */
+  categoryGroupId: z.coerce.number().int().optional(),
+  /**
+   * Narrows only the rows returned (not the totals or the category breakdown)
+   * to one top-level category. 0 = uncategorized, -1 = no rows at all.
+   */
+  listGroupId: z.coerce.number().int().min(-1).optional(),
   dateFrom: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   dateTo: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   /** Credit card / debit card (checking + card network) / checking account (no card network). */
@@ -14,10 +21,11 @@ export const transactionFiltersSchema = z.object({
   countryIso: z.string().length(2).optional(),
   isRecurring: z.enum(["true", "false"]).optional(),
   warningOnly: z.enum(["true", "false"]).optional(),
-  doubleChargeSuspects: z.enum(["true", "false"]).optional(),
-  /** Normalized merchant key when filtering double-charge suspects. */
-  doubleChargeMerchant: z.string().max(96).optional(),
   search: z.string().max(200).optional(),
+  /** Exact merchant, matched the same way bulk edits match a name. */
+  merchant: z.string().max(255).optional(),
+  /** Exact label, matched without regard to case. */
+  label: z.string().max(20).optional(),
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(100).default(25),
   sortBy: z.enum(["posted_date", "base_amount", "merchant_name", "category"]).default("posted_date"),

@@ -3,14 +3,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { formatCurrency } from "@/lib/format";
-import { CategoryTransactionsModal } from "@/components/category-transactions-modal";
+import { CategoryTransactionsModal, categoryTransactionsUrl } from "@/components/category-transactions-modal";
 import { chartListRowClass, chartMutedClass } from "@/lib/chart-ui";
 import {
   analyticsChartFiltersToSearchParams,
+  analyticsWindowDates,
   type AnalyticsChartFilters,
   DEFAULT_ANALYTICS_CHART_FILTERS,
   ANALYTICS_TXN_SIZE_OPEN,
 } from "@/lib/analytics/workspace-filters";
+import { FINTRK_TRANSACTIONS_CHANGED } from "@/lib/notify-transactions-changed";
 import { cn } from "@/lib/utils";
 
 export interface MerchantRow {
@@ -59,8 +61,8 @@ export function MerchantsAnalyticsList({
   const chartFiltersRef = useRef(chartFilters);
   chartFiltersRef.current = chartFilters;
 
-  const loadPage = useCallback(async (reset: boolean) => {
-    if (loadingRef.current) return;
+  const loadPage = useCallback(async (reset: boolean, background = false) => {
+    if (loadingRef.current && !background) return;
     if (!reset && !hasMoreRef.current) return;
 
     const gen = ++fetchGen.current;
@@ -68,26 +70,27 @@ export function MerchantsAnalyticsList({
       nextOffsetRef.current = 0;
       hasMoreRef.current = true;
       setHasMore(true);
-      setMerchants([]);
+      if (!background) setMerchants([]);
     }
 
     loadingRef.current = true;
-    setLoading(true);
-    setError(null);
+    if (!background) setLoading(true);
+    if (!background) setError(null);
 
     const off = nextOffsetRef.current;
     try {
       const params = analyticsChartFiltersToSearchParams(chartFiltersRef.current);
       params.set("offset", String(off));
       params.set("limit", String(PAGE));
-      const r = await fetch(`/api/analytics/merchants?${params}`);
+      const r = await fetch(`/api/analytics/merchants?${params}`, { cache: "no-store" });
       const j = await r.json();
       if (gen !== fetchGen.current) return;
 
       if (j.error) {
-        setError(typeof j.error === "string" ? j.error : "Failed to load");
+        if (!background) setError(typeof j.error === "string" ? j.error : "Failed to load");
         return;
       }
+      setError(null);
 
       if (reset && onDateRangeLabel) {
         onDateRangeLabel(
@@ -103,7 +106,7 @@ export function MerchantsAnalyticsList({
       if (reset) setMerchants(rows);
       else setMerchants((prev) => [...prev, ...rows]);
     } catch {
-      if (gen === fetchGen.current) setError("Could not load merchants");
+      if (gen === fetchGen.current && !background) setError("Could not load merchants");
     } finally {
       if (gen === fetchGen.current) {
         loadingRef.current = false;
@@ -118,6 +121,14 @@ export function MerchantsAnalyticsList({
       fetchGen.current += 1;
       loadingRef.current = false;
     };
+  }, [loadPage]);
+
+  useEffect(() => {
+    const onChanged = () => {
+      void loadPage(true, true);
+    };
+    window.addEventListener(FINTRK_TRANSACTIONS_CHANGED, onChanged);
+    return () => window.removeEventListener(FINTRK_TRANSACTIONS_CHANGED, onChanged);
   }, [loadPage]);
 
   useEffect(() => {
@@ -195,6 +206,12 @@ export function MerchantsAnalyticsList({
                   key={merchantKey(m)}
                   className={cn(chartListRowClass, "flex cursor-pointer items-center gap-3 px-2.5 py-2")}
                   onClick={() => setMerchantModal(m)}
+                  data-prefetch={categoryTransactionsUrl(
+                    { mode: "merchant", name: m.name, ...analyticsWindowDates(chartFilters) },
+                    m.currency,
+                    chartFilters.minAmount > 0 ? chartFilters.minAmount : undefined,
+                    chartFilters.maxAmount < ANALYTICS_TXN_SIZE_OPEN ? chartFilters.maxAmount : undefined,
+                  )}
                 >
                   <span className="w-5 shrink-0 text-right text-[10px] font-medium tabular-nums text-muted-foreground">
                     {rank}
@@ -242,7 +259,7 @@ export function MerchantsAnalyticsList({
         typeof document !== "undefined" &&
         createPortal(
           <CategoryTransactionsModal
-            filter={{ mode: "merchant", name: merchantModal.name }}
+            filter={{ mode: "merchant", name: merchantModal.name, ...analyticsWindowDates(chartFilters) }}
             currency={merchantModal.currency}
             minAmount={chartFilters.minAmount > 0 ? chartFilters.minAmount : undefined}
             maxAmount={

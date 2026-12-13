@@ -340,11 +340,11 @@ export function TransactionPeriodFilter({
     );
 
   return (
-    <div ref={rootRef} className={cn("relative min-w-0", className)}>
-      <span className="mb-1 block text-[8px] font-medium uppercase tracking-wider text-muted-foreground sm:text-[9px]">
+    <div ref={rootRef} className={cn("relative h-10 min-w-0", className)}>
+      <span className="absolute left-0.5 -top-4 text-[8px] font-medium uppercase tracking-wider text-muted-foreground sm:text-[9px]">
         Period
       </span>
-      <div className="flex items-center gap-1">
+      <div className="flex h-10 items-center gap-1">
         <button
           ref={triggerRef}
           type="button"

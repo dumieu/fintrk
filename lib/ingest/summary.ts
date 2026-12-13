@@ -22,6 +22,12 @@ export type IngestSummary = {
   partial: boolean;
   /** A newer version of a file imported before. */
   updated: boolean;
+  /** A month-to-date file: the month was still running when it was loaded. */
+  interim?: boolean;
+  /** Last day the file covers (YYYY-MM-DD). */
+  asOf?: string | null;
+  /** Lines not posted yet. Left out now, added by a later load once they post. */
+  pending?: number;
   aiCalls: number;
   costUsd: number;
 };
@@ -32,6 +38,15 @@ export function isIngestSummary(value: unknown): value is IngestSummary {
 }
 
 const count = (n: number) => n.toLocaleString("en-US");
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** "2026-12-09" as "Dec 9". */
+function shortDay(day: string): string {
+  const m = parseInt(day.slice(5, 7), 10);
+  const d = parseInt(day.slice(8, 10), 10);
+  return m >= 1 && m <= 12 && d >= 1 ? `${MONTHS[m - 1]} ${d}` : day;
+}
 
 export type SummaryText = {
   /** The result in two or three words. */
@@ -59,11 +74,13 @@ export function describeImport(
 
   const s = summary;
   const details: string[] = [];
+  if (s.interim) details.push(s.asOf ? `month to date, through ${shortDay(s.asOf)}` : "month to date");
   if (s.already > 0) details.push(`${count(s.already)} already in`);
   if (s.learned > 0 && s.added > 0) details.push(`${count(s.learned)} sorted your way`);
   if (s.skipped > 0) details.push(`${count(s.skipped)} skipped by your rules`);
   if (s.deleted > 0) details.push(`${count(s.deleted)} kept deleted`);
   if (s.uncategorized > 0) details.push(`${count(s.uncategorized)} to categorize`);
+  if ((s.pending ?? 0) > 0) details.push(`${count(s.pending!)} pending, added once posted`);
   if (s.unreadable > 0) details.push(`${count(s.unreadable)} unreadable`);
   if (s.partial) details.push("partly read, re-scan to finish");
   if (s.verified === "ok") details.push("totals match");

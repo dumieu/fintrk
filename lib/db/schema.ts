@@ -323,6 +323,17 @@ export const transactionIgnores = pgTable(
   ],
 );
 
+// ─── Data versions (per-user cache validator) ───────────────────────────────
+// Bumped by statement-level triggers installed in lib/data-version.ts on every
+// write to a table that feeds the cached reads. Clients drop cached reads taken
+// at an older version.
+
+export const userDataVersions = pgTable("user_data_versions", {
+  userId: varchar("user_id", { length: 255 }).primaryKey(),
+  version: bigint("version", { mode: "number" }).notNull(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+});
+
 // ─── Double-charge watchlist exclusions (per-user permanent dismissals) ─────
 
 export const doubleChargeWatchlistExclusions = pgTable(

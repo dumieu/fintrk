@@ -1,8 +1,9 @@
 import "server-only";
 import type { IngestSummary } from "./ingest/summary";
+import { resolveInterim } from "./ingest/interim";
 import { createHash } from "crypto";
 import Papa from "papaparse";
-import { and, asc, desc, eq, gte, inArray, isNull, lte, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, isNull, lte, sql } from "drizzle-orm";
 
 import { db, rawSql, resilientQuery, resilientRawSql } from "@/lib/db";
 import {
@@ -23,10 +24,16 @@ import { ensureTransactionWarningFlagColumn } from "@/lib/ensure-transaction-war
 import { ensureUserCategories } from "@/lib/ensure-user-categories";
 import { LUNA_MODEL } from "@/lib/openai-complete";
 import { logServerError } from "@/lib/safe-error";
-import { isStrongReferenceId } from "@/lib/txn-dedupe";
+import {
+  isBareDigitReference,
+  isStrongReferenceId,
+  recoverPrefixedReference,
+  referenceAliases,
+} from "@/lib/txn-dedupe";
 import { applyFileNameAccountType, resolveAccount, type AccountMeta } from "@/lib/ingest/account";
 import {
   classifyDescriptors,
+  classifyTravelCountries,
   describeGrid,
   emptyUsage,
   readDocument,
@@ -38,6 +45,7 @@ import {
 } from "@/lib/ingest/ai";
 import { loadImportRules, saveRuleHits } from "@/lib/ingest/automations";
 import { descriptorKey } from "@/lib/ingest/descriptor";
+import { statementForeignCharge } from "@/lib/ingest/foreign";
 import {
   analyzeGrid,
   inferDateOrder,
@@ -58,6 +66,7 @@ import { fail, LockTimeoutError, MAX_ATTEMPTS, requeue, setStage, withUserLock, 
 import { reconcileLines, referenceIdentity, type LedgerLine } from "@/lib/ingest/reconcile";
 import { sanitizeAiReferenceId } from "@/lib/ingest/reference";
 import { buildTravelMatcher, isTravelOverrideMatch } from "@/lib/ingest/travel";
+import { countryFromModel, decideTravelCountry, travelRowLabel } from "@/lib/ingest/travel-place";
 
 /**
  * Imports one statement.
@@ -87,6 +96,10 @@ type ReadResult = {
   unreadable: number;
   verified: IngestSummary["verified"];
   partial: boolean;
+  /** Lines the file marks as not posted, already left out of `rows`. */
+  pending: number;
+  /** The period end as printed, before a missing one is filled from the rows. */
+  printedEnd: string | null;
 };
 
 class PermanentIngestError extends Error {}
@@ -165,6 +178,7 @@ async function readGrid(
     method: IngestSummary["method"],
     unreadable: number,
     partial = false,
+    pending = 0,
   ): ReadResult => ({
     meta: completeMeta(account, fallback, rows),
     rows,
@@ -172,6 +186,16 @@ async function readGrid(
     unreadable,
     verified: null,
     partial,
+    pending,
+    printedEnd: account.statement_period_end,
+  });
+  /** What one upload said about its own dates says nothing about the next one. */
+  const timeless = (account: PartialAccountMeta): PartialAccountMeta => ({
+    ...account,
+    statement_period_start: null,
+    statement_period_end: null,
+    interim: false,
+    as_of: null,
   });
 
   // The same export layout for the same account: nothing to ask anyone.
@@ -195,7 +219,11 @@ async function readGrid(
     );
     if (memory) {
       const remembered = memory.mapping as ColumnMapping;
-      const mapping: ColumnMapping = { ...remembered, headerRow: analysis.mapping.headerRow };
+      const mapping: ColumnMapping = {
+        ...remembered,
+        headerRow: analysis.mapping.headerRow,
+        status: remembered.status ?? analysis.mapping.status ?? null,
+      };
       if (mappingFitsGrid(mapping, grid)) {
         mapping.dateOrder = inferDateOrder(
           grid.slice(mapping.headerRow + 1).map((r) => r[mapping.date] ?? ""),
@@ -209,12 +237,7 @@ async function readGrid(
               .set({ uses: sql`${ingestFormatMemory.uses} + 1`, updatedAt: new Date() })
               .where(eq(ingestFormatMemory.id, memory.id)),
           ).catch(() => {});
-          return finish(
-            { ...(memory.meta as PartialAccountMeta), statement_period_start: null, statement_period_end: null },
-            read.rows,
-            "memory",
-            read.unreadable,
-          );
+          return finish(timeless(memory.meta as PartialAccountMeta), read.rows, "memory", read.unreadable, false, read.pending);
         }
       }
     }
@@ -255,6 +278,7 @@ async function readGrid(
   if (theirs && (!mapping || ownRate < 0.98)) {
     const candidate: ColumnMapping = {
       ...theirs,
+      status: theirs.status ?? (theirs.headerRow === analysis.mapping?.headerRow ? (analysis.mapping?.status ?? null) : null),
       dateOrder: inferDateOrder(
         grid.slice(theirs.headerRow + 1).map((r) => r[theirs.date] ?? ""),
         theirs.dateOrder,
@@ -284,7 +308,7 @@ async function readGrid(
   }
 
   if (memoryKey && described) {
-    const meta = { ...account, statement_period_start: null, statement_period_end: null };
+    const meta = timeless(account);
     await resilientQuery(() =>
       db
         .insert(ingestFormatMemory)
@@ -295,7 +319,7 @@ async function readGrid(
         }),
     ).catch((err) => logServerError("ingest/format-memory", err));
   }
-  return finish(account, read.rows, "layout", read.unreadable);
+  return finish(account, read.rows, "layout", read.unreadable, false, read.pending);
 }
 
 async function readBinary(
@@ -311,13 +335,21 @@ async function readBinary(
   }
 
   let verified: IngestSummary["verified"] = null;
-  const out = doc.rows.reduce((n, r) => (r.amount < 0 ? n - r.amount : n), 0);
-  const inn = doc.rows.reduce((n, r) => (r.amount > 0 ? n + r.amount : n), 0);
   const close = (a: number, b: number) => Math.abs(a - b) <= 0.011;
-  const checks: boolean[] = [];
-  if (doc.totals.moneyOut !== null) checks.push(close(out, doc.totals.moneyOut));
-  if (doc.totals.moneyIn !== null) checks.push(close(inn, doc.totals.moneyIn));
-  if (checks.length > 0) verified = checks.every(Boolean) ? "ok" : "check";
+  /** Printed totals may or may not count lines that have not posted. Either reading can match. */
+  const matches = (rows: ExtractedRow[]): boolean | null => {
+    const out = rows.reduce((n, r) => (r.amount < 0 ? n - r.amount : n), 0);
+    const inn = rows.reduce((n, r) => (r.amount > 0 ? n + r.amount : n), 0);
+    const checks: boolean[] = [];
+    if (doc.totals.moneyOut !== null) checks.push(close(out, doc.totals.moneyOut));
+    if (doc.totals.moneyIn !== null) checks.push(close(inn, doc.totals.moneyIn));
+    return checks.length > 0 ? checks.every(Boolean) : null;
+  };
+  const all = matches(doc.rows);
+  if (all !== null) {
+    const posted = doc.rows.some((r) => r.pending) ? matches(doc.rows.filter((r) => !r.pending)) : null;
+    verified = all || posted ? "ok" : "check";
+  }
 
   return {
     meta: completeMeta(doc.account, { currency: ctx.mainCurrency, lastFour: null, accountType: null }, doc.rows),
@@ -326,10 +358,37 @@ async function readBinary(
     unreadable: 0,
     verified,
     partial: !doc.complete,
+    pending: 0,
+    printedEnd: doc.account.statement_period_end,
   };
 }
 
 // ─── Ledger lookups ──────────────────────────────────────────────────────────
+
+function referenceNeedles(references: string[]): string[] {
+  const out = new Set<string>();
+  for (const ref of references) {
+    const trimmed = ref.trim();
+    if (!trimmed) continue;
+    out.add(trimmed.toUpperCase());
+    for (const alias of referenceAliases(trimmed)) out.add(alias);
+  }
+  return [...out];
+}
+
+function referenceCompact(column: typeof transactions.referenceId | typeof txnTombstones.referenceId) {
+  return sql`regexp_replace(upper(${column}), '[^A-Z0-9]', '', 'g')`;
+}
+
+function referenceIn(
+  column: typeof transactions.referenceId | typeof txnTombstones.referenceId,
+  needles: string[],
+) {
+  return sql`${referenceCompact(column)} in (${sql.join(
+    needles.map((needle) => sql`${needle}`),
+    sql`, `,
+  )})`;
+}
 
 async function loadLedger(
   userId: string,
@@ -337,7 +396,12 @@ async function loadLedger(
   from: string,
   to: string,
   references: string[],
-): Promise<{ ledger: LedgerLine[]; knownReferenceKeys: Set<string> }> {
+): Promise<{
+  ledger: LedgerLine[];
+  knownReferenceKeys: Set<string>;
+  knownBareDigitKeys: Set<string>;
+}> {
+  const needles = referenceNeedles(references);
   const [rows, stones, refRows, refStones] = await Promise.all([
     resilientQuery(() =>
       db
@@ -377,31 +441,39 @@ async function loadLedger(
           ),
         ),
     ),
-    references.length === 0
+    needles.length === 0
       ? Promise.resolve([])
       : resilientQuery(() =>
           db
             .select({ referenceId: transactions.referenceId, amount: transactions.baseAmount })
             .from(transactions)
-            .where(and(eq(transactions.userId, userId), inArray(transactions.referenceId, references))),
+            .where(and(eq(transactions.userId, userId), referenceIn(transactions.referenceId, needles))),
         ),
-    references.length === 0
+    needles.length === 0
       ? Promise.resolve([])
       : resilientQuery(() =>
           db
             .select({ referenceId: txnTombstones.referenceId, amount: txnTombstones.baseAmount })
             .from(txnTombstones)
-            .where(and(eq(txnTombstones.userId, userId), inArray(txnTombstones.referenceId, references))),
+            .where(and(eq(txnTombstones.userId, userId), referenceIn(txnTombstones.referenceId, needles))),
         ),
   ]);
 
   const knownReferenceKeys = new Set<string>();
+  const knownBareDigitKeys = new Set<string>();
   for (const r of [...refRows, ...refStones]) {
-    if (r.referenceId) knownReferenceKeys.add(referenceIdentity(r.referenceId, r.amount));
+    if (!r.referenceId) continue;
+    const id = referenceIdentity(r.referenceId, r.amount);
+    if (isStrongReferenceId(r.referenceId) || referenceAliases(r.referenceId).length > 1) {
+      knownReferenceKeys.add(id);
+    } else if (isBareDigitReference(r.referenceId)) {
+      knownBareDigitKeys.add(id);
+    }
   }
   return {
     ledger: [...rows, ...stones.map((s) => ({ ...s, tombstone: true }))],
     knownReferenceKeys,
+    knownBareDigitKeys,
   };
 }
 
@@ -535,6 +607,7 @@ export async function processClaimedStatement(claimed: Claimed): Promise<void> {
         fileData: statements.fileData,
         status: statements.status,
         supersedesId: statements.supersedesId,
+        createdAt: statements.createdAt,
       })
       .from(statements)
       .where(eq(statements.id, statementId)),
@@ -585,20 +658,58 @@ export async function processClaimedStatement(claimed: Claimed): Promise<void> {
           mainCurrency,
         });
 
-    const meta = applyFileNameAccountType(read.meta, stmt.fileName);
+    /* A month-to-date file: work out the day it really reaches, and leave out
+       lines that have not posted. They come back, final, with the next load. */
+    const flagged = read.rows.filter((r) => r.pending);
+    const posted = flagged.length > 0 ? read.rows.filter((r) => !r.pending) : read.rows;
+    const span = resolveInterim({
+      rowDates: (posted.length > 0 ? posted : read.rows).map((r) => r.postedDate),
+      printedEnd: read.printedEnd,
+      printedAsOf: read.meta.as_of ?? null,
+      flagged: read.meta.interim === true,
+      uploadedOn: (stmt.createdAt ?? new Date()).toISOString().slice(0, 10),
+    });
+    /* Only a file that is still open can list a pending line. On a closed
+       statement the mark is a misreading, and the row is kept. */
+    const rowsIn = span.interim ? posted : read.rows;
+    const pendingCount = read.pending + (span.interim ? flagged.length : 0);
+
+    const meta = applyFileNameAccountType(
+      {
+        ...read.meta,
+        statement_period_end: span.interim && span.asOf ? span.asOf : read.meta.statement_period_end,
+      },
+      stmt.fileName,
+    );
     const accountId = await resolveAccount(userId, statementId, meta);
 
     // ── Match ───────────────────────────────────────────────────────────────
     await setStage(statementId, "matching");
     const rules = await loadImportRules(userId);
     let skipped = 0;
-    const lines = read.rows
+    const lines = rowsIn
       .map((row) => {
-        const reference = sanitizeAiReferenceId(row.reference, null, row.description);
+        const reference =
+          sanitizeAiReferenceId(row.reference, null, row.description) ??
+          recoverPrefixedReference(row.reference, row.description);
+        const baseCurrency = row.currency ?? meta.primary_currency;
+        const printed = statementForeignCharge(row.description, baseCurrency);
+        let foreignAmount = row.foreignAmount && row.foreignAmount > 0 ? row.foreignAmount : null;
+        let foreignCurrency = foreignAmount ? row.foreignCurrency ?? null : null;
+        if (printed) {
+          if (!foreignAmount) {
+            foreignAmount = printed.amount;
+            foreignCurrency = printed.currency;
+          } else if (!foreignCurrency && Math.abs(foreignAmount - printed.amount) < 0.01) {
+            foreignCurrency = printed.currency;
+          }
+        }
         return {
           ...row,
           description: row.description.trim(),
           reference: reference && isStrongReferenceId(reference) ? reference : null,
+          foreignAmount,
+          foreignCurrency,
         };
       })
       .filter((row) => {
@@ -768,11 +879,87 @@ export async function processClaimedStatement(claimed: Claimed): Promise<void> {
         }
       }
 
+      const labelLocked = new Set<number>();
       for (const i of missing) {
         const s = sorted.get(i)!;
         const nameKey = s.merchantName?.trim().toLowerCase();
         const ruleLabel = nameKey ? labelsByMerchant.get(nameKey) : undefined;
-        if (ruleLabel) s.label = ruleLabel;
+        if (ruleLabel) {
+          s.label = ruleLabel;
+          labelLocked.add(i);
+        }
+      }
+
+      const travelCategoryIds = new Set<number>([...travelParents, ...travelChildren.map((c) => c.id)]);
+      const homeCountry = (meta.country_iso ?? "").toUpperCase();
+      const travelAt = (i: number, currentCountry: string | null) => {
+        const line = lines[i]!;
+        const s = sorted.get(i)!;
+        return {
+          description: line.description,
+          merchantName: s.merchantName ?? line.description,
+          foreignCurrency: line.foreignCurrency,
+          baseCurrency: line.currency ?? meta.primary_currency,
+          currentCountry,
+          homeCountry,
+          isTravel: s.categoryId != null && travelCategoryIds.has(s.categoryId),
+        };
+      };
+
+      // A cleared country was a false home or a seller's office. Do not ask the model to put it back.
+      const askCountry: number[] = [];
+      for (const i of missing) {
+        const s = sorted.get(i)!;
+        const before = s.countryIso;
+        const decision = decideTravelCountry(travelAt(i, before));
+        if (decision.apply) s.countryIso = decision.countryIso;
+        const isTravel = s.categoryId != null && travelCategoryIds.has(s.categoryId);
+        const cleared = Boolean(before) && decision.apply && !s.countryIso;
+        if (isTravel && !s.countryIso && !cleared) askCountry.push(i);
+      }
+
+      if (askCountry.length > 0) {
+        const groups = new Map<string, number[]>();
+        for (const i of askCountry) {
+          const line = lines[i]!;
+          const key = `${line.description.trim().toLowerCase()}|${line.foreignCurrency ?? ""}`;
+          const list = groups.get(key);
+          if (list) list.push(i);
+          else groups.set(key, [i]);
+        }
+        const grouped = [...groups.values()];
+        const guesses = await classifyTravelCountries(
+          usage,
+          grouped.map((indexes) => {
+            const i = indexes[0]!;
+            const line = lines[i]!;
+            const s = sorted.get(i)!;
+            return {
+              description: line.description,
+              merchantName: s.merchantName,
+              currency: line.currency ?? meta.primary_currency,
+              foreignCurrency: line.foreignCurrency,
+            };
+          }),
+        );
+        grouped.forEach((indexes, g) => {
+          const guess = guesses[g];
+          if (!guess || guess.confidence < 0.85 || !guess.countryIso) return;
+          for (const i of indexes) {
+            const country = countryFromModel(travelAt(i, null), guess.countryIso);
+            if (country) sorted.get(i)!.countryIso = country;
+          }
+        });
+      }
+
+      for (const i of missing) {
+        const s = sorted.get(i)!;
+        s.label = travelRowLabel({
+          isTravel: s.categoryId != null && travelCategoryIds.has(s.categoryId),
+          countryIso: s.countryIso,
+          label: s.label,
+          labelLocked: labelLocked.has(i),
+        });
       }
     }
 
@@ -795,6 +982,7 @@ export async function processClaimedStatement(claimed: Claimed): Promise<void> {
           const line = lines[i]!;
           const s = sorted.get(i);
           const merchantName = s?.merchantName?.trim().toLowerCase().slice(0, 255) || undefined;
+          const baseCurrency = line.currency ?? meta.primary_currency;
           const fx =
             line.foreignAmount && line.foreignAmount > 0 ? Math.abs(line.amount) / line.foreignAmount : null;
           return {
@@ -811,7 +999,7 @@ export async function processClaimedStatement(claimed: Claimed): Promise<void> {
             categorySource: s?.categorySource ?? undefined,
             categoryConfidence: s?.confidence != null ? s.confidence.toFixed(2) : undefined,
             baseAmount: line.amount.toString(),
-            baseCurrency: line.currency ?? meta.primary_currency,
+            baseCurrency,
             foreignAmount: line.foreignAmount?.toString() ?? undefined,
             foreignCurrency: line.foreignAmount ? line.foreignCurrency ?? undefined : undefined,
             implicitFxRate: fx && Number.isFinite(fx) && fx < 1e6 ? fx.toFixed(6) : undefined,
@@ -852,7 +1040,7 @@ export async function processClaimedStatement(claimed: Claimed): Promise<void> {
     const summary: IngestSummary = {
       v: 1,
       method: read.method,
-      found: read.rows.length,
+      found: rowsIn.length,
       added: saved.added,
       already: saved.final.counts.duplicate + saved.conflicts,
       deleted: saved.final.counts.deleted,
@@ -864,6 +1052,8 @@ export async function processClaimedStatement(claimed: Claimed): Promise<void> {
       verified: read.verified,
       partial: read.partial,
       updated: stmt.supersedesId != null,
+      ...(span.interim ? { interim: true, asOf: span.asOf } : {}),
+      ...(pendingCount > 0 ? { pending: pendingCount } : {}),
       aiCalls: usage.calls,
       costUsd: Number(aiCostUsd(LUNA_MODEL, usage).toFixed(5)),
     };

@@ -16,8 +16,8 @@ import {
 import {
   accountKindSubtitleLabel,
   cardNetworkLabel,
-  formatCurrency,
   formatDate,
+  formatForeignCharge,
   formatFxSpread,
   formatMaskedNumber,
 } from "@/lib/format";
@@ -115,7 +115,7 @@ function TransactionInsightPanel({ txn }: { txn: TransactionInsightData }) {
           <section className="mb-1">
             <Row label="Foreign exchange" icon={Globe2}>
               <p className="tabular-nums">
-                {formatCurrency(Math.abs(parseFloat(txn.foreignAmount!)), txn.foreignCurrency!)}
+                {formatForeignCharge(txn.foreignAmount!, txn.foreignCurrency!)}
               </p>
               {rate != null && !Number.isNaN(rate) ? (
                 <p className="mt-1 text-[10px] text-muted-foreground">

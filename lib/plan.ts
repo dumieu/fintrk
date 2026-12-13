@@ -49,28 +49,34 @@ export async function hasProAccess(): Promise<boolean> {
   const { userId, sessionClaims } = await auth();
   if (!userId) return false;
 
-  // Single-account operator bypass (dumieu@gmail.com only). Verified with live email.
-  if (isBillingExemptUserId(userId)) {
-    try {
-      const user = await currentUser();
-      return isBillingExemptAccount(
-        user?.id,
-        user?.primaryEmailAddress?.emailAddress ?? null,
-      );
-    } catch {
-      return false;
-    }
-  }
+  if (isProMetadata(planFromSessionClaims(sessionClaims)) && !isBillingExemptUserId(userId)) return true;
 
-  if (isProMetadata(planFromSessionClaims(sessionClaims))) return true;
+  const known = liveProGrants.get(userId);
+  if (known && known > Date.now()) return true;
 
+  let granted = false;
   try {
     const user = await currentUser();
-    return isProMetadata(user?.publicMetadata);
+    // Single-account operator bypass (dumieu@gmail.com only). Verified with live email.
+    granted = isBillingExemptUserId(userId)
+      ? isBillingExemptAccount(user?.id, user?.primaryEmailAddress?.emailAddress ?? null)
+      : isProMetadata(user?.publicMetadata);
   } catch {
     return false;
   }
+  if (granted) {
+    if (liveProGrants.size > 500) liveProGrants.clear();
+    liveProGrants.set(userId, Date.now() + LIVE_GRANT_TTL_MS);
+  }
+  return granted;
 }
+
+/**
+ * Positive answers from the live Clerk lookup, per warm server instance. Saves a
+ * Clerk API round trip on every API call; a lapse is picked up within the TTL.
+ */
+const liveProGrants = new Map<string, number>();
+const LIVE_GRANT_TTL_MS = 5 * 60_000;
 
 export interface PlanState {
   isPro: boolean;

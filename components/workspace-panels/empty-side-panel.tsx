@@ -2,6 +2,7 @@
 
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useCallback, useState, type ReactNode } from "react";
+import { InsightEdgeHandle } from "@/components/workspace-panels/insight-edge-handle";
 import {
   PanelRailCenter,
   PanelRailFooter,
@@ -68,6 +69,7 @@ export function EmptySidePanel({
       role="complementary"
       aria-label={label}
       data-fintrk-side-panel={side}
+      data-open={side === "left" && open ? "true" : undefined}
       data-knock={knock || undefined}
       className={cn(
         "fintrk-side-panel z-30 flex flex-row",
@@ -82,8 +84,10 @@ export function EmptySidePanel({
       )}
       style={{
         width: open
-          ? FINTRK_SIDE_PANEL_RAIL_W_PX + panelWidthPx
-          : FINTRK_SIDE_PANEL_RAIL_W_PX,
+          ? (side === "left" ? panelWidthPx : FINTRK_SIDE_PANEL_RAIL_W_PX + panelWidthPx)
+          : side === "left"
+            ? 0
+            : FINTRK_SIDE_PANEL_RAIL_W_PX,
         ...(overlay
           ? { top: 0, bottom: bottomInsetPx, height: "auto" }
           : {}),
@@ -91,32 +95,12 @@ export function EmptySidePanel({
     >
       {side === "left" ? (
         <>
-          <button
-            type="button"
-            onClick={toggleOpen}
+          <InsightEdgeHandle
+            open={open}
+            label={label}
             title={toggleTitle}
-            aria-expanded={open}
-            aria-label={toggleTitle}
-            className={cn(
-              "group relative flex h-full shrink-0 flex-col items-center border-r border-chart-border bg-chart-surface/95 backdrop-blur-md",
-              "transition-colors hover:bg-[#0BC18D]/[0.08]",
-              open && "border-[#0BC18D]/40 bg-[#0BC18D]/[0.08]",
-            )}
-            style={{ width: FINTRK_SIDE_PANEL_RAIL_W_PX }}
-          >
-            <PanelRailStatusDot active={open} className="left-1/2 top-2 -translate-x-1/2" />
-            <PanelRailCenter label={label} arrow="left" layout="vertical" />
-            <PanelRailFooter className="mt-auto pb-2">
-              <PanelRailGrip orientation="vertical" />
-              <Chevron
-                className={cn(
-                  "h-3.5 w-3.5 text-muted-foreground transition group-hover:text-[#34E6B0]",
-                  chevronDir === "left" && "rotate-180",
-                )}
-                aria-hidden
-              />
-            </PanelRailFooter>
-          </button>
+            onClick={toggleOpen}
+          />
           <div
             aria-hidden={!open}
             className={cn(

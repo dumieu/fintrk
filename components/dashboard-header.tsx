@@ -2,10 +2,7 @@
 
 import { usePathname } from "next/navigation";
 import type { ReactNode } from "react";
-import { AppQuickNoteChromeSlot } from "@/components/app-top-chrome-slot";
 import { HamburgerMenu } from "@/components/hamburger-menu";
-import { DashboardUserMenu } from "@/components/dashboard-user-menu";
-import { SignOutControl } from "@/components/sign-out-control";
 import { CashflowSummary } from "@/components/cashflow-summary";
 import { CashflowLegendHelpButton } from "@/components/cashflow-legend-help";
 import {
@@ -83,10 +80,6 @@ export function DashboardHeader({
             {trailing}
           </div>
         ) : null}
-        {sessionActive ? <SignOutControl variant="header" /> : null}
-        <DashboardUserMenu />
-        {/* Desktop scratch-pad corner sits fixed top-right — reserve its slot. */}
-        <AppQuickNoteChromeSlot className="hidden md:block" />
       </div>
     </header>
   );

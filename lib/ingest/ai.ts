@@ -85,6 +85,19 @@ function text(value: unknown): string | null {
   return !t || /^null$/i.test(t) ? null : t;
 }
 
+/** Keep the statement's own line breaks. Collapse only padding spaces. */
+function statementText(value: string | null): string | null {
+  if (!value) return null;
+  const t = value
+    .replace(/\r\n/g, "\n")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n[ \t]+/g, "\n")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return t || null;
+}
+
 function currency(value: unknown): string | null {
   const t = text(value)?.toUpperCase().replace(/[^A-Z]/g, "") ?? "";
   return t.length === 3 ? t : null;
@@ -135,16 +148,20 @@ function readAccount(input: unknown): PartialAccountMeta {
     statement_period_start: coerceIsoDate(a.period_start),
     statement_period_end: coerceIsoDate(a.period_end),
     masked_last_four: lastFour.length >= 2 ? lastFour : null,
+    interim: a.interim === true,
+    as_of: coerceIsoDate(a.as_of),
   };
 }
 
-const ACCOUNT_SHAPE = `"account":{"institution":string|null,"type":"checking"|"savings"|"credit"|"investment"|"unknown","network":"visa"|"mastercard"|"amex"|"discover"|"jcb"|"unionpay"|"diners"|null,"currency":"ISO 4217 code","country":"ISO 3166 alpha-2"|null,"period_start":"YYYY-MM-DD"|null,"period_end":"YYYY-MM-DD"|null,"last_four":"last 4 digits of the card or account number"|null}`;
+const ACCOUNT_SHAPE = `"account":{"institution":string|null,"type":"checking"|"savings"|"credit"|"investment"|"unknown","network":"visa"|"mastercard"|"amex"|"discover"|"jcb"|"unionpay"|"diners"|null,"currency":"ISO 4217 code","country":"ISO 3166 alpha-2"|null,"period_start":"YYYY-MM-DD"|null,"period_end":"YYYY-MM-DD"|null,"last_four":"last 4 digits of the card or account number"|null,"interim":true|false,"as_of":"YYYY-MM-DD"|null}`;
 
 const ACCOUNT_RULES = `ACCOUNT
 - type: "credit" for a credit card statement (credit limit, minimum payment, statement balance). "checking" for a current, chequing, debit card or transaction account. "savings" for a savings account.
 - A file name with CC_ or CARD suggests a credit card; ACC_ or ACCOUNT suggests a bank account.
 - network: only for cards, from the printed brand or the first digit of a visible card number (4 visa, 5 or 2 mastercard, 3 amex/jcb/diners). null for a plain bank account.
-- last_four: digits only. Never output a full card or account number.`;
+- last_four: digits only. Never output a full card or account number.
+- interim: true when this is NOT a closed statement but a view of a period still in progress: "transaction history", "recent transactions", "current activity", "unbilled transactions", "transactions since last statement", "month to date", an online banking print-out or screenshot, or a period with no closing balance or statement date. false for an issued statement of a finished period.
+- as_of: the date the document says it was produced or is current to ("as of", "as at", "printed on", "generated on", "transactions up to"). null when it prints none. Never guess it from the rows.`;
 
 // ─── 1. Read a document ──────────────────────────────────────────────────────
 
@@ -156,10 +173,12 @@ Return ONE JSON object:
 "rows":[[date,description,amount,foreign_amount,foreign_currency,reference], ...],
 "done":true}
 
+A row has six items. Add a seventh item, true, ONLY for a line the document itself marks as not posted yet: "pending", "authorised", "on hold", "processing", or a line listed under a heading such as "Pending transactions". Never add it for any other reason. "Unbilled" lines that have posted are not pending.
+
 ROWS
 - One row per money movement, in the order printed. Include every one, on every page.
 - date: "YYYY-MM-DD". When a line prints two dates, use the transaction (purchase / value) date, not the posting date. Use the same choice for the whole statement. Take the year from the statement period. Decide day/month order from the statement's country and its other dates.
-- description: the printed text of the line, unchanged. Join text that wraps onto the next line. Do not clean it, shorten it, or add to it.
+- description: every word the statement prints for that transaction, unchanged. Include the description, the payee, the city, and any comment, remark, message, or purpose on the following lines. Do not stop at the merchant name. Do not drop or shorten a comment. Keep a line break between the statement's own lines. Join only a word that is split across a line wrap.
 - amount: a number in the account currency. NEGATIVE for money out (purchases, fees, withdrawals, payments made from an account). POSITIVE for money in (payments to a card, refunds, deposits, salary). "CR" on a card statement means money in.
 - foreign_amount, foreign_currency: only when the line shows an original amount in another currency. Otherwise null.
 - reference: a bank-issued transaction code printed on the line (Ref No, ARN, Trace, Transaction ID, FIT ID). null when the line has none. Never the merchant, never a card or account number.
@@ -200,19 +219,22 @@ function readRows(input: unknown, period: { start: string | null; end: string | 
     } else continue;
 
     const postedDate = coerceIsoDate(cells[0], period);
-    const description = text(cells[1])?.replace(/\s+/g, " ") ?? null;
+    const description = statementText(text(cells[1]));
     const amount = coerceAmount(cells[2]);
     if (!postedDate || !description || amount === null || amount === 0) continue;
     const foreignAmount = coerceAmount(cells[3]);
     rows.push({
       postedDate,
-      description: description.slice(0, 500),
+      description: description.slice(0, 4000),
       amount,
       currency: null,
       foreignAmount: foreignAmount !== null && foreignAmount !== 0 ? Math.abs(foreignAmount) : null,
       foreignCurrency: currency(cells[4]),
       reference: text(cells[5]),
       balance: null,
+      ...(cells[6] === true || cells[6] === "true" || (item && !Array.isArray(item) && (item as Record<string, unknown>).pending === true)
+        ? { pending: true }
+        : {}),
     });
   }
   return rows;
@@ -359,7 +381,7 @@ const GRID_SYSTEM = `You are shown the first lines of a bank or card export (CSV
 
 {${ACCOUNT_SHAPE},
 "header_row": row number of the column header line, or -1 when there is none,
-"columns":{"date":n,"description":[n,...],"amount":n|null,"debit":n|null,"credit":n|null,"type":n|null,"currency":n|null,"balance":n|null,"reference":n|null,"foreign_amount":n|null,"foreign_currency":n|null},
+"columns":{"date":n,"description":[n,...],"amount":n|null,"debit":n|null,"credit":n|null,"type":n|null,"currency":n|null,"balance":n|null,"reference":n|null,"foreign_amount":n|null,"foreign_currency":n|null,"status":n|null},
 "positive_is_spend":true|false,
 "date_order":"DMY"|"MDY"}
 
@@ -369,6 +391,7 @@ COLUMNS
 - amount: use when ONE column holds the amount. debit and credit: use when money out and money in are in SEPARATE columns; then amount is null.
 - type: a column of DR / CR or Debit / Credit markers next to a single amount column. Otherwise null.
 - reference: a column of bank transaction codes. Not a card number. Otherwise null.
+- status: a column saying whether each line is Posted or Pending. Otherwise null.
 - positive_is_spend: for a single amount column, true when a purchase is printed as a positive number (common on card exports), false when a purchase is printed as a negative number.
 - date_order: "DMY" when dates read day first, "MDY" when month first. For unambiguous formats (2026-03-09, 9 Mar 2026) answer "DMY".
 
@@ -431,6 +454,7 @@ export async function describeGrid(
           reference: columnIndex(cols.reference),
           foreignAmount: columnIndex(cols.foreign_amount),
           foreignCurrency: columnIndex(cols.foreign_currency),
+          status: columnIndex(cols.status),
           positiveIsDebit: root.positive_is_spend === true,
           dateOrder: root.date_order === "MDY" ? "MDY" : "DMY",
         };
@@ -465,7 +489,7 @@ One entry per input line, same index.
 
 - merchant: the business or counterparty as a person would say it, all lowercase ("AMZN*2847362" is "amazon", "UBER *EATS" is "uber eats", "SQ *BLUE BOTTLE 4411" is "blue bottle"). Drop store numbers, cities, card rails and codes. When a line is listed with "known:" names and one of them is the same business, use that exact name.
 - category: exactly one slug from the list below. Read the whole line, not only the merchant: words like rent, salary, insurance, fuel, groceries decide it. When a "known:" name for the same business shows a category, use it.
-- country: ISO 3166 alpha-2 where the purchase happened, from the line or the currency. null when unclear.
+- country: ISO 3166 alpha-2 where the purchase happened. Use a city, a card-terminal country code, or a currency that belongs to one country. null when unclear. EUR and USD alone are not a country. A booking site or an airline's home city is not where the money was spent.
 - recurring: 1 when this is a subscription, rent, salary, insurance, loan or utility that repeats on a schedule. Otherwise 0.
 - confidence: 0 to 1 for the category.
 
@@ -546,4 +570,77 @@ export async function classifyDescriptors(
     await Promise.all(batches.slice(at, at + CLASSIFY_CONCURRENCY).map(runBatch));
   }
   return { results, failed };
+}
+
+// ─── 4. Country of a travel charge the statement did not already prove ───────
+
+export type TravelCountryItem = {
+  description: string;
+  merchantName: string | null;
+  currency: string;
+  foreignCurrency: string | null;
+};
+
+export type TravelCountryGuess = {
+  countryIso: string | null;
+  confidence: number;
+};
+
+const TRAVEL_COUNTRY_SYSTEM = `You name the country where a travel purchase happened. Return ONE JSON object:
+{"r":[[index,country,confidence], ...]}
+One entry per input line, same index.
+
+- country: ISO 3166 alpha-2 of the place the money was spent. Read the city, the shop, and a currency that belongs to one country.
+- null when the line does not prove one country. EUR and USD are used in many countries. A booking site, an airline, or a car-rental brand's home city is the company's office, not the trip. The card's own country is not the trip unless the line names a place there.
+- confidence: 0 to 1 that this is the country of the purchase. 0 when country is null.`;
+
+/**
+ * Asks where an unresolved travel charge happened. A failed batch leaves
+ * those rows unlabeled, and the import still saves.
+ */
+export async function classifyTravelCountries(
+  usage: UsageTotals,
+  items: TravelCountryItem[],
+): Promise<(TravelCountryGuess | null)[]> {
+  const results: (TravelCountryGuess | null)[] = new Array(items.length).fill(null);
+  if (items.length === 0) return results;
+
+  const batches: number[][] = [];
+  for (let at = 0; at < items.length; at += CLASSIFY_BATCH) {
+    batches.push(Array.from({ length: Math.min(CLASSIFY_BATCH, items.length - at) }, (_, i) => at + i));
+  }
+
+  const runBatch = async (indexes: number[]) => {
+    const lines = indexes.map((itemIndex, i) => {
+      const item = items[itemIndex]!;
+      const fx = item.foreignCurrency && item.foreignCurrency !== item.currency ? ` fx:${item.foreignCurrency}` : "";
+      const merchant = item.merchantName ? ` | merchant: ${item.merchantName.slice(0, 80)}` : "";
+      return `${i}. ${item.description.slice(0, 180)}${merchant} | ${item.currency}${fx}`;
+    });
+    try {
+      const { json } = await ask(usage, {
+        system: TRAVEL_COUNTRY_SYSTEM,
+        user: `${lines.join("\n")}\n\nReturn the JSON.`,
+        temperature: 0,
+        maxOutputTokens: Math.min(8000, 200 + indexes.length * 24),
+      });
+      const root = record(json);
+      const list = Array.isArray(root.r) ? root.r : Array.isArray(json) ? json : [];
+      for (const entry of list) {
+        if (!Array.isArray(entry)) continue;
+        const local = typeof entry[0] === "number" ? entry[0] : Number(entry[0]);
+        const itemIndex = indexes[local];
+        if (itemIndex === undefined) continue;
+        const confidence = typeof entry[2] === "number" ? Math.min(1, Math.max(0, entry[2])) : 0;
+        results[itemIndex] = { countryIso: iso2(entry[1]), confidence };
+      }
+    } catch {
+      // Leave this batch unlabeled. The rows still import.
+    }
+  };
+
+  for (let at = 0; at < batches.length; at += CLASSIFY_CONCURRENCY) {
+    await Promise.all(batches.slice(at, at + CLASSIFY_CONCURRENCY).map(runBatch));
+  }
+  return results;
 }

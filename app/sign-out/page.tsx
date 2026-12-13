@@ -3,6 +3,7 @@
 import { useEffect } from "react";
 import { useClerk } from "@clerk/nextjs";
 import { Loader2 } from "lucide-react";
+import { clearDataCache } from "@/lib/data-cache/core";
 
 /** Direct URL fallback: `/sign-out` always ends the Clerk session. */
 export default function SignOutPage() {
@@ -10,7 +11,7 @@ export default function SignOutPage() {
 
   useEffect(() => {
     if (!loaded) return;
-    void signOut({ redirectUrl: "/" });
+    void clearDataCache().finally(() => signOut({ redirectUrl: "/" }));
   }, [loaded, signOut]);
 
   return (

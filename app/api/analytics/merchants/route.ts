@@ -3,8 +3,9 @@ import { requireAppAuth } from "@/lib/auth-resilient";
 import { db, resilientQuery } from "@/lib/db";
 import { transactions } from "@/lib/db/schema";
 import { and, eq, or, sql } from "drizzle-orm";
+import { netOutflowSumSql } from "@/lib/db/excluded-transactions";
 import { logServerError } from "@/lib/safe-error";
-import { analyticsSubcategoryColor } from "@/lib/analytics-category-colors";
+import { loadCategoryPalette } from "@/lib/category-palette-server";
 import {
   insightsAmountSql,
   insightsBaseOutflowSql,
@@ -54,7 +55,7 @@ async function dominantCategoriesForMerchants(
         currency: transactions.baseCurrency,
         category: sql<string | null>`${parentCategory.name}`,
         subcategory: merchantCategoryLabelSql,
-        total: sql<string>`SUM(ABS(CAST(${transactions.baseAmount} AS numeric)))`,
+        total: sql<string>`${netOutflowSumSql()}`,
       })
       .from(transactions)
       .leftJoin(
@@ -84,6 +85,8 @@ async function dominantCategoriesForMerchants(
       ),
   );
 
+  const palette = await loadCategoryPalette(userId);
+
   const best = new Map<
     string,
     { category: string | null; subcategory: string; color: string | null; total: number }
@@ -93,12 +96,13 @@ async function dominantCategoriesForMerchants(
     const currency = row.currency ?? "";
     const key = merchantPairKey(name, currency);
     const total = parseFloat(row.total ?? "0");
+    if (!(total > 0)) continue;
     const cur = best.get(key);
     if (!cur || total > cur.total) {
       best.set(key, {
         category: row.category,
         subcategory: row.subcategory,
-        color: analyticsSubcategoryColor(row.category, row.subcategory),
+        color: row.category ? palette.sub(row.category, row.subcategory) : palette.category(row.subcategory),
         total,
       });
     }
@@ -136,14 +140,14 @@ export async function GET(request: NextRequest) {
     const window = await resolveInsightsSpendWindow(userId, filter);
     const base = insightsBaseOutflowSql(userId, window.primaryCurrency);
     const windowSql = insightsDateWindowSql(window);
-    const amountParts = insightsAmountSql(filter);
+    const amountParts = insightsAmountSql(userId, filter);
     const legendParts = insightsLegendFilterSql(userId, filter);
 
     const rows = await resilientQuery(() =>
       db
         .select({
           name: transactions.merchantName,
-          total: sql<string>`SUM(ABS(CAST(${transactions.baseAmount} AS numeric)))`,
+          total: sql<string>`${netOutflowSumSql()}`,
           count: sql<number>`COUNT(*)::int`,
           currency: transactions.baseCurrency,
         })
@@ -166,7 +170,8 @@ export async function GET(request: NextRequest) {
           ),
         )
         .groupBy(transactions.merchantName, transactions.baseCurrency)
-        .orderBy(sql`SUM(ABS(CAST(${transactions.baseAmount} AS numeric))) DESC`)
+        .having(sql`${netOutflowSumSql()} > 0`)
+        .orderBy(sql`${netOutflowSumSql()} DESC`)
         .limit(fetchLimit)
         .offset(offset),
     );
