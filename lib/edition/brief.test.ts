@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { applyEditorial, buildBrief, editorialInput, paceFinding, priorityFinding } from "./brief";
-import { canIssue, nextIssue } from "./cadence";
+import { canIssue, nextIssue, operatorEditionWindow } from "./cadence";
 import { buildMonthPace } from "../analytics/month-pace";
 import type { Entry, Priority } from "./types";
 
@@ -18,6 +18,21 @@ test("both a new billing window and a full month must pass, even after a short c
   assert.equal(canIssue({ ...w, end: time("2026-03-03") }, w.start, w.end), false);
   assert.equal(nextIssue(time("2028-01-31")), time("2028-02-29"));
   assert.equal(nextIssue(time("2026-12-14")), time("2027-01-14"));
+});
+
+test("the operator window stays open for the current UTC month and refreshes once", () => {
+  const now = Date.parse("2026-12-15T02:30:00Z");
+  const window = operatorEditionWindow(now);
+  assert.deepEqual(window, {
+    start: Date.parse("2026-12-01T00:00:00Z"),
+    end: Date.parse("2027-01-01T00:00:00Z"),
+  });
+  assert.equal(canIssue(window, null, now), true);
+  assert.equal(canIssue(window, Date.parse("2026-12-02T00:00:00Z"), now), false);
+  assert.equal(canIssue(window, Date.parse("2026-11-15T02:30:00Z"), now), true);
+  const yearEnd = Date.parse("2026-12-31T23:59:59Z");
+  assert.equal(operatorEditionWindow(yearEnd).end, Date.parse("2027-01-01T00:00:00Z"));
+  assert.equal(canIssue(operatorEditionWindow(yearEnd), null, yearEnd), true);
 });
 
 function entry(id: string, month: string, amount: number, category = "Dining"): Entry {

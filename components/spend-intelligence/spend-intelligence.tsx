@@ -984,6 +984,18 @@ export function SpendIntelligence({
     };
   }, [model?.projection, pace]);
 
+  const projectedDay = useMemo(() => {
+    const key = projection?.key;
+    if (!key || effGran !== "month") return null;
+    const now = new Date();
+    const current = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    if (key === current) return now.getDate();
+    const posted = shared?.latestPostedDate?.slice(0, 10);
+    const postedDay = posted?.startsWith(`${key}-`) ? Number(posted.slice(8, 10)) : NaN;
+    if (postedDay >= 1 && postedDay <= 31) return postedDay;
+    return pace?.month === key && pace.asOfDay > 0 ? pace.asOfDay : null;
+  }, [projection?.key, effGran, shared?.latestPostedDate, pace]);
+
   const ghost = useMemo<ChartGhost | null>(() => {
     const p = projection;
     if (!p || !series) return null;
@@ -1268,6 +1280,7 @@ export function SpendIntelligence({
                   onTargetChange={(v) => setTarget(v / mult)}
                   spikes={model.spikes}
                   ghost={ghost}
+                  projectedDay={projectedDay}
                   immediate={dragging}
                   enter={!drillActive && prefsReady}
                   onSegmentClick={openSegment}

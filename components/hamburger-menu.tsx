@@ -46,6 +46,7 @@ export function HamburgerMenu({ sessionActive = false }: { sessionActive?: boole
   }, [sheetOpen]);
 
   const navItems = [
+    { label: "Spend Intelligence", href: `${basePath}/analytics`, icon: BarChart3 },
     {
       label: "Transactions & Statements",
       href: `${basePath}/transactions`,
@@ -53,7 +54,6 @@ export function HamburgerMenu({ sessionActive = false }: { sessionActive?: boole
       match: (p: string) =>
         p.startsWith(`${basePath}/transactions`) || p.startsWith(`${basePath}/upload`),
     },
-    { label: "Spend Intelligence", href: `${basePath}/analytics`, icon: BarChart3 },
     { label: "Cashflow", href: `${basePath}/cashflow`, icon: Waves },
     { label: "Net Worth Atlas", href: `${basePath}/net-worth`, icon: Sparkles },
   ];

@@ -1,6 +1,9 @@
 /**
- * Hard-coded billing bypass for exactly one FinTRK operator account.
+ * Exactly one FinTRK operator account, always treated as a superuser.
  * Resolved from Clerk: dumieu@gmail.com -> user_3ByRytaG0lqkggny8spfV8yCpXF
+ *
+ * Pro access and Fin Monthly are on for this account without a Stripe subscription.
+ * Everyone else still needs a second verified paid month before Fin Monthly.
  *
  * NEVER widen: no env vars, no lists, no domain wildcards, no role checks.
  */

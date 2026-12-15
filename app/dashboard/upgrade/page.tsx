@@ -27,7 +27,7 @@ export default async function UpgradePage({
 }) {
   const params = await searchParams;
   const sessionId = typeof params.session_id === "string" ? params.session_id.trim() : "";
-  const { isPro, status, renewsAt, manageable } = await getPlanState();
+  const { isPro, status, renewsAt, manageable, operator } = await getPlanState();
   const label = statusLabel(status, renewsAt);
 
   return (
@@ -46,7 +46,9 @@ export default async function UpgradePage({
                 You&rsquo;re on FinTRK Pro
               </h1>
               <p className="mx-auto mt-2 max-w-xl text-sm text-muted-foreground sm:text-base">
-                Manage your plan, switch billing periods, or update payment details below.
+                {operator && !manageable
+                  ? "Full access is on for this account."
+                  : "Manage your plan, switch billing periods, or update payment details below."}
               </p>
               {label ? (
                 <p className="mt-3 text-sm font-medium" style={{ color: ACCENT_HEX }}>
@@ -70,7 +72,11 @@ export default async function UpgradePage({
 
         {sessionId ? <CheckoutReturn sessionId={sessionId} /> : null}
 
-        {isPro && manageable ? <ManageBillingButton /> : <UpgradePricing canTrial={!manageable} />}
+        {isPro && manageable ? (
+          <ManageBillingButton />
+        ) : operator ? null : (
+          <UpgradePricing canTrial={!manageable} />
+        )}
 
         <p className="mt-8 text-center text-xs text-muted-foreground">
           Billing is handled securely by Stripe. Prices in USD.

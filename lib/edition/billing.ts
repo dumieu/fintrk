@@ -2,7 +2,7 @@ import "server-only";
 
 import { clerkClient } from "@clerk/nextjs/server";
 
-import { isBillingExemptUserId } from "@/lib/billing-exempt";
+import { isBillingExemptAccount, isBillingExemptUserId } from "@/lib/billing-exempt";
 import { readPlanMetadata } from "@/lib/entitlement";
 import { logServerError } from "@/lib/safe-error";
 import {
@@ -13,11 +13,13 @@ import {
   PRICE_LOOKUP_MONTHLY,
   PRO_PLAN,
 } from "@/lib/stripe";
+import { operatorEditionWindow } from "./cadence";
 import { hasSettledCharge, requiredInvoices, verifiedProItem } from "./paid-period";
 
 /** Current paid subscription month in UTC milliseconds, [start, end). No demo or trial access. */
 export async function paidEditionWindow(userId: string): Promise<{ start: number; end: number } | null> {
-  if (!userId || isBillingExemptUserId(userId)) return null;
+  if (!userId) return null;
+  if (isBillingExemptUserId(userId)) return operatorWindow(userId);
 
   try {
     const user = await (await clerkClient()).users.getUser(userId);
@@ -57,6 +59,19 @@ export async function paidEditionWindow(userId: string): Promise<{ start: number
     }));
 
     return settled.every(Boolean) && Date.now() < required.window.end ? required.window : null;
+  } catch (err) {
+    logServerError("edition_billing", err);
+    return null;
+  }
+}
+
+/** Live email must still match. Stripe is never consulted for this one account. */
+async function operatorWindow(userId: string) {
+  try {
+    const user = await (await clerkClient()).users.getUser(userId);
+    const email = user.primaryEmailAddress?.emailAddress ?? null;
+    if (!isBillingExemptAccount(user.id, email)) return null;
+    return operatorEditionWindow(Date.now());
   } catch (err) {
     logServerError("edition_billing", err);
     return null;

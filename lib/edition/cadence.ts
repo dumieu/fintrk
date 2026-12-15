@@ -1,5 +1,13 @@
 export type PaidWindow = { start: number; end: number };
 
+/** Standing coverage for the operator account: the current UTC month, [start, end). */
+export function operatorEditionWindow(now: number): PaidWindow {
+  const date = new Date(now);
+  const start = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
+  const end = Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1);
+  return { start, end };
+}
+
 /** One full UTC calendar month, clamping the 29th through 31st to month end. */
 export function nextIssue(issued: number) {
   const d = new Date(issued);

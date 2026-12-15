@@ -94,6 +94,8 @@ export interface MorphChartProps {
   onPeriodClick?: (index: number, origin: { l: number; r: number; t: number; b: number }) => void;
   /** Click on the projected bar. */
   onGhostClick?: () => void;
+  /** Day inside the projected month, shown on that axis tick only. */
+  projectedDay?: number | null;
   onLayerHover?: (layer: string | null) => void;
   className?: string;
 }
@@ -136,6 +138,11 @@ function minorLabel(key: string, g: Granularity): string {
   if (g === "month") return periodLabel(key, "short").slice(0, 3);
   if (g === "quarter") return key.slice(5);
   return key;
+}
+
+/** Projected month only: 15-Dec. Other ticks stay as the month. */
+function projectedMonthLabel(key: string, day: number): string {
+  return `${String(day).padStart(2, "0")}-${periodLabel(key.slice(0, 7), "short").slice(0, 3)}`;
 }
 
 function groupLabel(key: string, g: Granularity): string | null {
@@ -207,6 +214,7 @@ export function MorphChart({
   onSegmentClick,
   onPeriodClick,
   onGhostClick,
+  projectedDay = null,
   onLayerHover,
   className,
 }: MorphChartProps) {
@@ -540,6 +548,7 @@ export function MorphChart({
   const stride = minorStride(g, pxPer);
   const keyAt = (i: number) => (i < n ? series.keys[i] : nextPeriodKey(series.keys[n - 1]));
   const labelLast = Math.min(ghostExtends ? n : n - 1, Math.ceil(params.d1) - 1);
+  const tickLast = Math.max(iLast, g === "month" && ghostOn && projectedDay != null && ghost!.index <= labelLast ? ghost!.index : iLast);
 
   const groups: { label: string; x0: number; x1: number; startsAt: number }[] = [];
   for (let i = iFirst; i <= labelLast; i++) {
@@ -1007,20 +1016,21 @@ export function MorphChart({
           })}
         </g>
         <g>
-          {Array.from({ length: Math.max(0, iLast - iFirst + 1) }, (_, idx) => iFirst + idx).map((i) => {
+          {Array.from({ length: Math.max(0, tickLast - iFirst + 1) }, (_, idx) => iFirst + idx).map((i) => {
             const key = keyAt(i);
             const x0 = X(i);
             const x1 = X(i + 1);
             if (x1 < box.x - 1 || x0 > box.x + box.w + 1) return null;
             const live = i < n;
+            const projected = g === "month" && ghostOn && projectedDay != null && i === ghost!.index;
             const show = showsMinor(key, g, stride);
             const hot = axisHot === i;
             const traced = hover?.i === i;
-            if (!show && !hot && !traced) {
+            if (!show && !hot && !traced && !projected) {
               if (!live || !onPeriodClick) return null;
             }
             const dim = !live || (series.partialLast && i === n - 1);
-            const labelOn = (show || traced) && !(hot && onPeriodClick);
+            const labelOn = (show || traced || projected) && !(hot && onPeriodClick);
             return (
               <g
                 key={`xl-${i}`}
@@ -1054,7 +1064,7 @@ export function MorphChart({
                     className="si-axis-tick"
                     style={{ fillOpacity: dim ? 0.6 : 1 }}
                   >
-                    {minorLabel(key, g)}
+                    {projected ? projectedMonthLabel(key, projectedDay!) : minorLabel(key, g)}
                   </text>
                 ) : null}
               </g>
@@ -1062,7 +1072,9 @@ export function MorphChart({
           })}
         </g>
         {axisHot != null && axisHot < n && onPeriodClick ? (() => {
-          const label = periodLabel(series.keys[axisHot], "short");
+          const label = g === "month" && ghostOn && projectedDay != null && axisHot === ghost!.index
+            ? projectedMonthLabel(keyAt(axisHot), projectedDay)
+            : periodLabel(series.keys[axisHot], "short");
           const pw = label.length * 6.2 + 36;
           const col = columnOf(axisHot);
           const mid = (col.l + col.r) / 2;

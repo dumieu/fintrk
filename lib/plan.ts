@@ -84,24 +84,31 @@ export interface PlanState {
   renewsAt: number | null;
   /** Has a Stripe customer => can open the billing portal to manage/cancel. */
   manageable: boolean;
+  /** The single operator account. Full access does not depend on Stripe. */
+  operator: boolean;
 }
 
 /** Full plan snapshot for the billing page (reads live Clerk metadata). */
 export async function getPlanState(): Promise<PlanState> {
   try {
     const user = await currentUser();
-    if (!user) return { isPro: false, status: null, renewsAt: null, manageable: false };
+    if (!user) return { isPro: false, status: null, renewsAt: null, manageable: false, operator: false };
     const meta = readPlanMetadata(user.publicMetadata);
     const stripeCustomerId = (user.privateMetadata as Record<string, unknown> | null)?.[
       "stripeCustomerId"
     ];
+    const operator = isBillingExemptAccount(
+      user.id,
+      user.primaryEmailAddress?.emailAddress ?? null,
+    );
     return {
-      isPro: isProMetadata(user.publicMetadata),
+      isPro: operator || isProMetadata(user.publicMetadata),
       status: meta.planStatus ?? null,
       renewsAt: meta.planRenewsAt ?? null,
       manageable: typeof stripeCustomerId === "string" && stripeCustomerId.length > 0,
+      operator,
     };
   } catch {
-    return { isPro: false, status: null, renewsAt: null, manageable: false };
+    return { isPro: false, status: null, renewsAt: null, manageable: false, operator: false };
   }
 }
