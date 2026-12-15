@@ -27,7 +27,7 @@ export default async function AuthPage({
   if (CLERK_CONFIGURED) {
     const { auth } = await import("@clerk/nextjs/server");
     const { userId } = await auth();
-    if (userId) redirect("/dashboard");
+    if (userId) redirect("/dashboard/analytics");
   }
 
   const segments = (await params).rest ?? [];
@@ -72,7 +72,7 @@ export default async function AuthPage({
               routing="path"
               path="/auth"
               signUpUrl="/auth/sign-up"
-              fallbackRedirectUrl="/dashboard"
+              fallbackRedirectUrl="/dashboard/analytics"
             />
           )
         ) : (

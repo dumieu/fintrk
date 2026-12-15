@@ -3,6 +3,8 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { motion } from "framer-motion";
+import { placeHoverCard } from "@/lib/smart-tooltip-position";
+import { EditionClue } from "@/components/edition/surfaces";
 import { Clock, Minus, Sparkles, TrendingDown, TrendingUp, Zap } from "lucide-react";
 import {
   MOSAIC_UNIT,
@@ -175,18 +177,29 @@ export function MosaicTooltip({
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const h = el.offsetHeight;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    let left = clientX + 20;
-    if (left + width > vw - 10) left = clientX - 20 - width;
-    left = Math.max(10, left);
-    let top = clientY - 40;
-    if (top + h > vh - 10) top = vh - 10 - h;
-    top = Math.max(10, top);
-    el.style.left = `${left}px`;
-    el.style.top = `${top}px`;
-  });
+    const place = () => {
+      placeHoverCard(el, {
+        anchorLeft: clientX,
+        anchorRight: clientX,
+        clientY,
+        preferredWidth: width,
+        gap: 18,
+      });
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(el);
+    const vv = window.visualViewport;
+    window.addEventListener("resize", place);
+    vv?.addEventListener("resize", place);
+    vv?.addEventListener("scroll", place);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", place);
+      vv?.removeEventListener("resize", place);
+      vv?.removeEventListener("scroll", place);
+    };
+  }, [clientX, clientY, width, node.id, kind, drivers.length, members.length, stats.insight.text]);
 
   if (typeof document === "undefined") return null;
 
@@ -195,14 +208,13 @@ export function MosaicTooltip({
   const eyebrow = kind === "category" ? "Category" : kind === "more" ? `${node.category} · smaller lines` : node.category;
 
   return createPortal(
+    <div ref={ref} data-si-tip="" className="pointer-events-none fixed z-[300]" style={{ width }}>
     <motion.div
-      ref={ref}
       role="tooltip"
       initial={{ opacity: 0, y: 6, scale: 0.98 }}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       transition={{ type: "spring", stiffness: 520, damping: 38, mass: 0.6 }}
-      className="si-tooltip pointer-events-none fixed z-[300] overflow-hidden rounded-[18px] border border-chart-border text-card-foreground"
-      style={{ left: clientX + 20, top: clientY - 40, width }}
+      className="si-tooltip overflow-hidden rounded-[18px] border border-chart-border text-card-foreground"
     >
       <div
         className="pointer-events-none absolute inset-x-0 top-0 h-24 opacity-70"
@@ -352,9 +364,11 @@ export function MosaicTooltip({
           </div>
         ) : null}
 
+        {g === "month" && <EditionClue category={node.category} month={key} />}
         <p className={cn("mt-3 text-[10px] text-muted-foreground")}>Click to open the transactions</p>
       </div>
-    </motion.div>,
+    </motion.div>
+    </div>,
     document.body,
   );
 }

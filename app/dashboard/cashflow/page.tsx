@@ -32,6 +32,8 @@ import { chartOverlayPillClass } from "@/lib/chart-ui";
 import { cn } from "@/lib/utils";
 import { useAppHref } from "@/lib/app-base-path";
 import { WorkspacePanelShell } from "@/components/workspace-panels/workspace-panel-shell";
+import { BriefStrip } from "@/components/edition/surfaces";
+import { useEdition } from "@/components/edition/provider";
 
 interface Filters {
   dateFrom: string;
@@ -39,6 +41,7 @@ interface Filters {
 }
 
 export default function CashflowPage() {
+  const { edition } = useEdition();
   const { setRibbon } = useDashboardRibbon();
   const uploadHref = useAppHref("/upload");
   const [data, setData] = useState<CashflowSankeyData | null>(null);
@@ -241,6 +244,7 @@ export default function CashflowPage() {
   return (
     <WorkspacePanelShell
       leftLabel="Insights"
+      leftContent={edition ? <BriefStrip stacked /> : undefined}
       centerMode="fill"
     >
       <div className="flex min-h-0 flex-1 justify-center overflow-hidden bg-app-canvas">
@@ -248,6 +252,7 @@ export default function CashflowPage() {
         ref={sankeySelectionRef}
         className={`app-container flex h-full min-h-0 flex-col ${selectedCategory ? "overflow-y-auto" : "overflow-hidden"}`}
       >
+        {hasData && activePreset === "all" && <BriefStrip />}
         <div
           ref={sankeyAreaRef}
           className="relative flex min-h-0 w-full flex-1 items-center justify-center"

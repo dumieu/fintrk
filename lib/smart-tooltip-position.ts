@@ -198,3 +198,98 @@ export function computeSmartTooltipPlacement(input: SmartTooltipPlacementInput):
 
   return clampToViewport(cx + gap, cy + gap, w, h, margin, winW, winH);
 }
+
+export interface FittedCard {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Park a hover card so its box stays inside the viewport.
+ * Width and height are the visual size. A card larger than the viewport is
+ * shrunk to the free area; the caller scales the element to that size.
+ */
+export function fitFloatingCard(input: {
+  anchorLeft: number;
+  anchorRight: number;
+  clientY: number;
+  width: number;
+  height: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  margin?: number;
+  gap?: number;
+}): FittedCard {
+  const margin = input.margin ?? 10;
+  const gap = input.gap ?? 14;
+  const vw = input.viewportWidth;
+  const vh = input.viewportHeight;
+  const width = Math.max(0, Math.min(input.width, Math.max(0, vw - margin * 2)));
+  const height = Math.max(0, Math.min(input.height, Math.max(0, vh - margin * 2)));
+
+  const anchorL = Math.min(input.anchorLeft, input.anchorRight);
+  const anchorR = Math.max(input.anchorLeft, input.anchorRight);
+  const roomRight = vw - margin - (anchorR + gap);
+  const roomLeft = anchorL - gap - margin;
+  const leftRaw = roomRight >= roomLeft ? anchorR + gap : anchorL - gap - width;
+
+  const minLeft = margin;
+  const maxLeft = Math.max(margin, vw - margin - width);
+  const minTop = margin;
+  const maxTop = Math.max(margin, vh - margin - height);
+  const topRaw = input.clientY - Math.min(72, height * 0.12);
+
+  return {
+    left: Math.min(maxLeft, Math.max(minLeft, leftRaw)),
+    top: Math.min(maxTop, Math.max(minTop, topRaw)),
+    width,
+    height,
+  };
+}
+
+/** Measure the card, scale it if it is taller than the screen, then pin it inside the viewport. */
+export function placeHoverCard(
+  el: HTMLElement,
+  input: {
+    anchorLeft: number;
+    anchorRight: number;
+    clientY: number;
+    preferredWidth: number;
+    gap?: number;
+  },
+): void {
+  const margin = 10;
+  const vv = window.visualViewport;
+  const vw = vv?.width ?? window.innerWidth;
+  const vh = vv?.height ?? window.innerHeight;
+  const ox = vv?.offsetLeft ?? 0;
+  const oy = vv?.offsetTop ?? 0;
+  const width = Math.floor(Math.min(input.preferredWidth, Math.max(160, vw - margin * 2)));
+  const maxHeight = Math.max(80, vh - margin * 2);
+
+  el.style.transform = "";
+  el.style.width = `${width}px`;
+  const natural = el.offsetHeight;
+  const scale = natural > maxHeight ? maxHeight / natural : 1;
+  const visW = width * scale;
+  const visH = Math.max(natural, 1) * scale;
+  const fitted = fitFloatingCard({
+    anchorLeft: input.anchorLeft,
+    anchorRight: input.anchorRight,
+    clientY: input.clientY,
+    width: visW,
+    height: visH,
+    viewportWidth: vw,
+    viewportHeight: vh,
+    margin,
+    gap: input.gap,
+  });
+
+  // Floor so a fractional pixel cannot paint past the viewport edge.
+  el.style.left = `${Math.floor(fitted.left + ox)}px`;
+  el.style.top = `${Math.floor(fitted.top + oy)}px`;
+  el.style.transformOrigin = "top left";
+  el.style.transform = scale < 0.999 ? `scale(${scale})` : "";
+}

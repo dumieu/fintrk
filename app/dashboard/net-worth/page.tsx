@@ -10,6 +10,7 @@ import {
 } from "react";
 import { motion } from "framer-motion";
 import { Loader2, Eye, EyeOff, Activity, Layers3 } from "lucide-react";
+import { useEdition } from "@/components/edition/provider";
 import {
   horizonFor,
   MAX_PROJECTION_AGE,
@@ -25,6 +26,7 @@ import { LeverDeck } from "./_components/levers";
 import { BalanceSheet } from "./_components/balance-sheet";
 import { InsightDeck } from "./_components/insights";
 import { ScenarioMatrix } from "./_components/scenarios";
+import { ScenarioComposer } from "./_components/scenario-composer";
 
 /** Until the user enters a DOB, every projection anchors to this age. */
 const FALLBACK_AGE = 40;
@@ -63,13 +65,12 @@ const SAMPLE_ITEMS: NetWorthItem[] = [
 ];
 
 export default function NetWorthPage() {
+  const { eligible } = useEdition();
   const [items, setItems] = useState<NetWorthItem[]>([]);
   const [settings, setSettings] = useState<NetWorthSettings>(DEFAULT_SETTINGS);
   const [initialItems, setInitialItems] = useState<NetWorthItem[]>([]);
   const [initialSettings, setInitialSettings] = useState<NetWorthSettings>(DEFAULT_SETTINGS);
   const [loading, setLoading] = useState(true);
-  const [showBands, setShowBands] = useState(true);
-  const [showClasses, setShowClasses] = useState(true);
   const firstLoad = useRef(true);
 
   // ─── Initial load ─────────────────────────────────────────────────────────
@@ -107,18 +108,6 @@ export default function NetWorthPage() {
       cancelled = true;
     };
   }, []);
-
-  // ─── Live engine ──────────────────────────────────────────────────────────
-  const projection = useMemo(() => project(items, settings), [items, settings]);
-
-  // Monte Carlo + scenarios are heavier: run them on deferred inputs so
-  // slider drags stay at 60fps while the bands catch up a frame later.
-  const deferredItems = useDeferredValue(items);
-  const deferredSettings = useDeferredValue(settings);
-  const mc = useMemo(
-    () => monteCarlo(deferredItems, deferredSettings, { runs: 400, seed: 1337 }),
-    [deferredItems, deferredSettings],
-  );
 
   const isDirty = useMemo(
     () =>
@@ -164,38 +153,6 @@ export default function NetWorthPage() {
     return () => clearTimeout(id);
   }, [items, settings, isDirty, loading, save]);
 
-  // ─── Mutations ───────────────────────────────────────────────────────────
-  const addAsset = useCallback(() => {
-    setItems((prev) => [
-      ...prev,
-      { kind: "asset", category: "investments", label: "New asset", amount: 0, currency: settings.currency, growthRate: null },
-    ]);
-  }, [settings.currency]);
-
-  const addLiability = useCallback(() => {
-    setItems((prev) => [
-      ...prev,
-      { kind: "liability", category: "credit_card", label: "New liability", amount: 0, currency: settings.currency, growthRate: null },
-    ]);
-  }, [settings.currency]);
-
-  const updateItem = useCallback((idx: number, patch: Partial<NetWorthItem>) => {
-    setItems((prev) => prev.map((it, i) => (i === idx ? { ...it, ...patch } : it)));
-  }, []);
-
-  const removeItem = useCallback((idx: number) => {
-    setItems((prev) => prev.filter((_, i) => i !== idx));
-  }, []);
-
-  const addPresetItem = useCallback(
-    (item: NetWorthItem) => {
-      setItems((prev) => [...prev, { ...item, currency: settings.currency }]);
-    },
-    [settings.currency],
-  );
-
-  const seedExample = useCallback(() => setItems(SAMPLE_ITEMS), []);
-
   if (loading) {
     return (
       <div className="min-h-[80vh] bg-app-canvas">
@@ -206,6 +163,81 @@ export default function NetWorthPage() {
     );
   }
 
+  return (
+    <Atlas
+      key={eligible ? "edition" : "standard"}
+      scenariosEnabled={eligible}
+      items={items}
+      setItems={setItems}
+      plan={settings}
+      setPlan={setSettings}
+    />
+  );
+}
+
+// Only the parent owns autosave. A preview and its lever edits live here,
+// and leaving the edition unmounts the draft without touching the plan.
+function Atlas({ items, setItems, plan, setPlan, scenariosEnabled }: {
+  items: NetWorthItem[];
+  setItems: React.Dispatch<React.SetStateAction<NetWorthItem[]>>;
+  plan: NetWorthSettings;
+  setPlan: React.Dispatch<React.SetStateAction<NetWorthSettings>>;
+  scenariosEnabled: boolean;
+}) {
+  const [preview, setPreview] = useState<NetWorthSettings | null>(null);
+  const [showBands, setShowBands] = useState(true);
+  const [showClasses, setShowClasses] = useState(true);
+  const settings = preview ?? plan;
+  const undoPreview = () => setPreview(null);
+  function changeSettings(patch: Partial<NetWorthSettings>) {
+    if (preview) setPreview((s) => s && { ...s, ...patch });
+    else setPlan((s) => ({ ...s, ...patch }));
+  }
+
+  const baseline = useMemo(() => project(items, plan), [items, plan]);
+  const projection = useMemo(() => preview ? project(items, preview) : baseline, [items, preview, baseline]);
+
+  // Monte Carlo + scenarios are heavier: run them on deferred inputs so
+  // slider drags stay at 60fps while the bands catch up a frame later.
+  const deferredItems = useDeferredValue(items);
+  const deferredSettings = useDeferredValue(settings);
+  const mc = useMemo(
+    () => monteCarlo(deferredItems, deferredSettings, { runs: 400, seed: 1337 }),
+    [deferredItems, deferredSettings],
+  );
+
+  // ─── Mutations ───────────────────────────────────────────────────────────
+  const addAsset = useCallback(() => {
+    setItems((prev) => [
+      ...prev,
+      { kind: "asset", category: "investments", label: "New asset", amount: 0, currency: settings.currency, growthRate: null },
+    ]);
+  }, [settings.currency, setItems]);
+
+  const addLiability = useCallback(() => {
+    setItems((prev) => [
+      ...prev,
+      { kind: "liability", category: "credit_card", label: "New liability", amount: 0, currency: settings.currency, growthRate: null },
+    ]);
+  }, [settings.currency, setItems]);
+
+  const updateItem = useCallback((idx: number, patch: Partial<NetWorthItem>) => {
+    setItems((prev) => prev.map((it, i) => (i === idx ? { ...it, ...patch } : it)));
+  }, [setItems]);
+
+  const removeItem = useCallback((idx: number) => {
+    setItems((prev) => prev.filter((_, i) => i !== idx));
+  }, [setItems]);
+
+  const addPresetItem = useCallback(
+    (item: NetWorthItem) => {
+      setItems((prev) => [...prev, { ...item, currency: settings.currency }]);
+    },
+    [settings.currency, setItems],
+  );
+
+  const seedExample = useCallback(() => setItems(SAMPLE_ITEMS), [setItems]);
+
   const mode: "nominal" | "real" = settings.showInflationAdjusted ? "real" : "nominal";
 
   return (
@@ -214,7 +246,7 @@ export default function NetWorthPage() {
 
       <div className="relative mx-auto max-w-7xl px-4 pb-24 pt-8">
         {/* ────────── COMMAND CENTER ────────── */}
-        <CommandCenter projection={projection} mc={mc} settings={settings} />
+        <CommandCenter projection={projection} mc={mc} settings={settings} previewing={!!preview} />
 
         {/* ────────── WEALTH TRAJECTORY ────────── */}
         <motion.div
@@ -236,7 +268,7 @@ export default function NetWorthPage() {
             <div className="flex flex-wrap gap-1.5">
               <Toggle
                 active={settings.showInflationAdjusted}
-                onClick={() => setSettings((s) => ({ ...s, showInflationAdjusted: !s.showInflationAdjusted }))}
+                onClick={() => changeSettings({ showInflationAdjusted: !settings.showInflationAdjusted })}
                 icon={settings.showInflationAdjusted ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
               >
                 {settings.showInflationAdjusted ? "Real $ (today)" : "Nominal $"}
@@ -249,9 +281,21 @@ export default function NetWorthPage() {
               </Toggle>
             </div>
           </div>
+          {scenariosEnabled && (
+            <ScenarioComposer
+              plan={plan}
+              baseline={baseline}
+              preview={preview}
+              projection={projection}
+              onPreview={setPreview}
+              onUndo={undoPreview}
+            />
+          )}
           <div className="mt-2">
             <WealthCurve
               series={projection.series}
+              planSeries={preview ? baseline.series : undefined}
+              showInsight={scenariosEnabled}
               bands={showBands ? mc.bands : null}
               settings={settings}
               currency={settings.currency}
@@ -261,10 +305,9 @@ export default function NetWorthPage() {
               showBands={showBands}
               showClasses={showClasses}
               onRetirementAgeChange={(age) =>
-                setSettings((s) => ({
-                  ...s,
-                  retirementAge: Math.max(s.currentAge, Math.min(MAX_PROJECTION_AGE, age)),
-                }))
+                changeSettings({
+                  retirementAge: Math.max(settings.currentAge, Math.min(MAX_PROJECTION_AGE, age)),
+                })
               }
             />
           </div>
@@ -281,7 +324,8 @@ export default function NetWorthPage() {
             settings={settings}
             projection={projection}
             dobFallbackAge={FALLBACK_AGE}
-            onChange={(patch) => setSettings((s) => ({ ...s, ...patch }))}
+            onChange={changeSettings}
+            onUndoPreview={preview ? undoPreview : undefined}
           />
         </motion.div>
 
@@ -322,18 +366,27 @@ export default function NetWorthPage() {
           transition={{ delay: 0.26 }}
           className="mt-6"
         >
-          <BalanceSheet
-            items={items}
-            currency={settings.currency}
-            defaultRate={settings.defaultGrowthRate}
-            inflationRate={settings.inflationRate}
-            onAddAsset={addAsset}
-            onAddLiability={addLiability}
-            onAddPresetItem={addPresetItem}
-            onUpdate={updateItem}
-            onRemove={removeItem}
-            onSeedExample={seedExample}
-          />
+          {preview ? (
+            <p className="text-center text-xs text-muted-foreground">
+              The balance sheet stays fixed for comparison.{" "}
+              <button type="button" onClick={undoPreview} className="font-semibold text-emerald-700 hover:underline dark:text-emerald-300">
+                Undo preview to edit
+              </button>
+            </p>
+          ) : (
+            <BalanceSheet
+              items={items}
+              currency={settings.currency}
+              defaultRate={settings.defaultGrowthRate}
+              inflationRate={settings.inflationRate}
+              onAddAsset={addAsset}
+              onAddLiability={addLiability}
+              onAddPresetItem={addPresetItem}
+              onUpdate={updateItem}
+              onRemove={removeItem}
+              onSeedExample={seedExample}
+            />
+          )}
         </motion.div>
 
         {/* footer note */}

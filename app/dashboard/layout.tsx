@@ -10,6 +10,7 @@ import { StatementViewerHost } from "@/components/statement-viewer-host";
 import { resilientAuth } from "@/lib/auth-resilient";
 import { DataCacheProvider } from "@/components/data-cache-provider";
 import { WarningNotice } from "@/components/warning-notice";
+import { EditionProvider } from "@/components/edition/provider";
 
 const CLERK_CONFIGURED = !!process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
 
@@ -32,7 +33,9 @@ export default async function DashboardLayout({
         <DashboardProGate />
         <UpgradeRedirectGuard />
         <AppQuickNote />
-        <DashboardLayoutChrome sessionActive>{children}</DashboardLayoutChrome>
+        <EditionProvider key={userId}>
+          <DashboardLayoutChrome sessionActive>{children}</DashboardLayoutChrome>
+        </EditionProvider>
         <ProcessingBanner />
         <WarningNotice />
         <StatementViewerHost />

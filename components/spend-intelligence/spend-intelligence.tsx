@@ -54,6 +54,7 @@ import {
   type WindowRange,
 } from "@/lib/analytics/spend-signals";
 import { useChartSurface } from "@/lib/chart-ui";
+import { useEscapeLayer } from "@/lib/use-escape-layer";
 import { FINTRK_TRANSACTIONS_CHANGED } from "@/lib/notify-transactions-changed";
 import { cn } from "@/lib/utils";
 import { ResetFiltersButton } from "@/components/reset-filters-button";
@@ -73,6 +74,7 @@ const DAILY_DAYS = 60;
 const DISCRETIONARY_ORDER = ["Non-discretionary", "Semi-discretionary", "Discretionary"] as const;
 const PREFS_KEY = "fintrk-spend-intelligence";
 const TARGET_KEY = "fintrk-spend-intelligence-target";
+const INCOME_KEY = "fintrk-household-income";
 const RAIL_MIN_WIDTH = 1120;
 
 const UNIT: Record<Granularity, string> = { day: "day", month: "month", quarter: "quarter", year: "year" };
@@ -219,6 +221,10 @@ export function SpendIntelligence({
   const [filtersReady, setFiltersReady] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [targetMonthly, setTargetMonthly] = useState<number | null>(null);
+  const [householdMonthly, setHouseholdMonthly] = useState<number | null>(null);
+  const [incomeMenu, setIncomeMenu] = useState<{ x: number; y: number } | null>(null);
+  const [incomeDialog, setIncomeDialog] = useState(false);
+  const [incomeDraft, setIncomeDraft] = useState("");
   const [emphasis, setEmphasis] = useState<string | null>(null);
   const [trace, setTrace] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
@@ -258,6 +264,8 @@ export function SpendIntelligence({
     try {
       const t = Number(window.localStorage.getItem(TARGET_KEY));
       if (Number.isFinite(t) && t > 0) setTargetMonthly(t);
+      const inc = Number(window.localStorage.getItem(INCOME_KEY));
+      if (Number.isFinite(inc) && inc > 0) setHouseholdMonthly(inc);
     } catch {
       /* storage unavailable */
     }
@@ -308,6 +316,21 @@ export function SpendIntelligence({
       /* storage unavailable */
     }
   }, []);
+
+  const setHouseholdIncome = useCallback((monthly: number | null) => {
+    setHouseholdMonthly(monthly);
+    try {
+      if (monthly == null) window.localStorage.removeItem(INCOME_KEY);
+      else window.localStorage.setItem(INCOME_KEY, String(Math.round(monthly)));
+    } catch {
+      /* storage unavailable */
+    }
+  }, []);
+
+  useEscapeLayer(incomeDialog || incomeMenu != null, () => {
+    setIncomeDialog(false);
+    setIncomeMenu(null);
+  });
 
   useEffect(() => {
     const t = window.setTimeout(() => setSizeApplied(sizeDraft), 220);
@@ -509,6 +532,13 @@ export function SpendIntelligence({
   }, [data, shared, stackBy, typeSeries, drillActive, drill, effGran]);
 
   const n = series?.keys.length ?? 0;
+  const mult = effGran === "quarter" ? 3 : effGran === "year" ? 12 : 1;
+  const incomePerPeriod =
+    householdMonthly != null && householdMonthly > 0 && effGran !== "day" ? householdMonthly * mult : null;
+  const viewSeries = useMemo(() => {
+    if (!series || incomePerPeriod == null) return series;
+    return { ...series, income: series.keys.map(() => incomePerPeriod) };
+  }, [series, incomePerPeriod]);
 
   const monthSteps = useMemo(() => {
     if (!data || data.granularity === "day") return [] as string[];
@@ -726,9 +756,9 @@ export function SpendIntelligence({
   const currency = data?.primaryCurrency ?? "USD";
 
   const model = useMemo(() => {
-    if (!series || n === 0) return null;
+    if (!series || !viewSeries || n === 0) return null;
     const focus = rangeIsAll ? defaultFocus(series) : range;
-    const cmp = compareWindows(series, focus, hidden);
+    const cmp = compareWindows(viewSeries, focus, hidden);
     const label = windowLabel(series, focus, rangeIsAll);
     const spikes = detectSpikes(series, hidden);
     const season = comparable ? seasonality(series) : null;
@@ -752,9 +782,9 @@ export function SpendIntelligence({
         unit: len === 1 ? unit : `${len} ${unit}s`,
         per: unit,
       }),
-      signals: buildSignals({ series, cmp, spikes, season, symbol, incomeComparable: comparable }),
+      signals: buildSignals({ series: viewSeries, cmp, spikes, season, symbol, incomeComparable: comparable }),
     };
-  }, [series, n, rangeIsAll, range, hidden, comparable, symbol]);
+  }, [series, viewSeries, n, rangeIsAll, range, hidden, comparable, symbol]);
 
   /* ── filters for the Insights panel ────────────────────────────────── */
 
@@ -808,6 +838,27 @@ export function SpendIntelligence({
       dateTo: periodKeyRange(series.keys[focus.to - 1]).dateTo,
     });
   }, [series, model]);
+
+  const openIncomeDialog = useCallback(() => {
+    setIncomeMenu(null);
+    if (householdMonthly != null) {
+      setIncomeDraft(String(Math.round(householdMonthly)));
+    } else if (series && effGran !== "day") {
+      const focus = rangeIsAll ? defaultFocus(series) : range;
+      const avg = compareWindows(series, focus, hidden).incomeAvg;
+      setIncomeDraft(avg != null ? String(Math.round(avg / mult)) : "");
+    } else {
+      setIncomeDraft("");
+    }
+    setIncomeDialog(true);
+  }, [householdMonthly, series, effGran, rangeIsAll, range, hidden, mult]);
+
+  const saveHouseholdIncome = useCallback(() => {
+    const amount = parseHouseholdIncome(incomeDraft);
+    if (amount == null) return;
+    setHouseholdIncome(amount);
+    setIncomeDialog(false);
+  }, [incomeDraft, setHouseholdIncome]);
 
   const onSignalAction = useCallback(
     (a: SignalAction) => {
@@ -874,7 +925,6 @@ export function SpendIntelligence({
 
   /* ── derived view data ─────────────────────────────────────────────── */
 
-  const mult = effGran === "quarter" ? 3 : effGran === "year" ? 12 : 1;
   const targetPerPeriod = comparable && effGran !== "day" && targetMonthly != null ? targetMonthly * mult : null;
 
   /* ── the month in progress ─────────────────────────────────────────── */
@@ -1171,6 +1221,8 @@ export function SpendIntelligence({
           unit={UNIT[effGran]}
           spark={visibleSpark(series, hidden, focus)}
           incomeAvg={comparable && effGran !== "day" ? cmp.incomeAvg : null}
+          householdIncome={incomePerPeriod}
+          onEditIncome={openIncomeDialog}
           projection={projection}
           onProjectionClick={paceReady ? () => setPaceOpen(true) : undefined}
           narrative={model.narrative}
@@ -1180,8 +1232,8 @@ export function SpendIntelligence({
         />
         {toolbar}
         <div className="flex min-h-0 flex-1 gap-4">
-          <div className="flex min-w-0 flex-1 flex-col gap-1">
-            <div className="relative min-h-0 flex-1">
+          <div className="chart-stage flex min-w-0 flex-1 flex-col gap-1">
+            <div className="chart-stage-frame relative min-h-0 flex-1">
               {loading ? <div className="si-loading-bar absolute inset-x-0 top-0 z-10 h-px" /> : null}
               <div
                 className={cn(
@@ -1192,7 +1244,7 @@ export function SpendIntelligence({
                 <MorphChart
                   key={chartKey}
                   className="h-full"
-                  series={series}
+                  series={viewSeries ?? series}
                   range={range}
                   focus={focus}
                   focusLabel={model.label}
@@ -1205,6 +1257,12 @@ export function SpendIntelligence({
                   surface={surface}
                   showIncome={showIncome && comparable}
                   incomeComparable={comparable}
+                  incomeFlat={incomePerPeriod != null}
+                  onIncomeContextMenu={
+                    showIncome && comparable && effGran !== "day"
+                      ? (point) => setIncomeMenu(point)
+                      : undefined
+                  }
                   showTrend={showTrend}
                   target={targetPerPeriod}
                   onTargetChange={(v) => setTarget(v / mult)}
@@ -1405,12 +1463,183 @@ export function SpendIntelligence({
                 dateTo: incomeModal.dateTo,
               }}
               currency={currency}
-              onClose={() => setIncomeModal(null)}
+            onClose={() => setIncomeModal(null)}
+          />,
+          document.body,
+        )
+      : null}
+      {incomeMenu && typeof document !== "undefined"
+        ? createPortal(
+            <IncomeContextMenu
+              x={incomeMenu.x}
+              y={incomeMenu.y}
+              onSet={openIncomeDialog}
+              onClose={() => setIncomeMenu(null)}
+            />,
+            document.body,
+          )
+        : null}
+      {incomeDialog && typeof document !== "undefined"
+        ? createPortal(
+            <HouseholdIncomeDialog
+              symbol={symbol}
+              draft={incomeDraft}
+              canClear={householdMonthly != null}
+              onDraft={setIncomeDraft}
+              onSave={saveHouseholdIncome}
+              onClear={() => {
+                setHouseholdIncome(null);
+                setIncomeDialog(false);
+              }}
+              onClose={() => setIncomeDialog(false)}
             />,
             document.body,
           )
         : null}
     </>
+  );
+}
+
+function parseHouseholdIncome(raw: string): number | null {
+  const cleaned = raw.replace(/,/g, "").replace(/[^0-9.]/g, "");
+  if (!cleaned || cleaned === ".") return null;
+  const n = Number(cleaned);
+  if (!Number.isFinite(n) || n <= 0 || n > 100_000_000) return null;
+  return Math.round(n);
+}
+
+function IncomeContextMenu({
+  x,
+  y,
+  onSet,
+  onClose,
+}: {
+  x: number;
+  y: number;
+  onSet: () => void;
+  onClose: () => void;
+}) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const onPointer = (e: MouseEvent) => {
+      if (ref.current?.contains(e.target as Node)) return;
+      onClose();
+    };
+    const onScroll = () => onClose();
+    window.addEventListener("mousedown", onPointer);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onScroll);
+    return () => {
+      window.removeEventListener("mousedown", onPointer);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onScroll);
+    };
+  }, [onClose]);
+
+  const left = Math.max(8, Math.min(x, window.innerWidth - 208));
+  const top = Math.max(8, Math.min(y, window.innerHeight - 44));
+
+  return (
+    <div
+      ref={ref}
+      role="menu"
+      aria-label="Income line"
+      className="fixed z-[280] min-w-[188px] rounded-lg border border-chart-border bg-popover p-1 text-popover-foreground shadow-xl"
+      style={{ left, top }}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        autoFocus
+        onClick={onSet}
+        className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] font-medium text-foreground hover:bg-chart-hover"
+      >
+        <span className="h-[2px] w-3.5 shrink-0 rounded-full bg-[#34E6B0]" />
+        Set Household Income
+      </button>
+    </div>
+  );
+}
+
+function HouseholdIncomeDialog({
+  symbol,
+  draft,
+  canClear,
+  onDraft,
+  onSave,
+  onClear,
+  onClose,
+}: {
+  symbol: string;
+  draft: string;
+  canClear: boolean;
+  onDraft: (value: string) => void;
+  onSave: () => void;
+  onClear: () => void;
+  onClose: () => void;
+}) {
+  const parsed = parseHouseholdIncome(draft);
+  return (
+    <div className="fixed inset-0 z-[300] flex items-center justify-center bg-black/55 p-4" onMouseDown={onClose}>
+      <form
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="household-income-title"
+        className="w-full max-w-sm rounded-2xl border border-chart-border bg-popover p-4 text-popover-foreground shadow-xl"
+        onMouseDown={(e) => e.stopPropagation()}
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (parsed != null) onSave();
+        }}
+      >
+        <h2 id="household-income-title" className="text-[15px] font-semibold tracking-tight text-foreground">
+          Set Household Income
+        </h2>
+        <p className="mt-1.5 text-[12.5px] leading-relaxed text-muted-foreground">
+          Replaces detected income. The green line stays flat, and the per-month card and net use this amount.
+        </p>
+        <label htmlFor="household-income" className="mt-4 block text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+          Per month
+        </label>
+        <div className="relative mt-1.5">
+          <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-sm text-muted-foreground">{symbol}</span>
+          <input
+            id="household-income"
+            autoFocus
+            inputMode="decimal"
+            value={draft}
+            onChange={(e) => onDraft(e.target.value)}
+            placeholder="8000"
+            className="h-9 w-full rounded-lg border border-chart-border bg-chart-muted pr-3 pl-8 text-sm tabular-nums text-foreground outline-none focus:border-[#0BC18D]/50"
+          />
+        </div>
+        <div className="mt-4 flex items-center justify-between gap-2">
+          {canClear ? (
+            <button type="button" onClick={onClear} className="text-xs font-semibold text-muted-foreground hover:text-foreground hover:underline">
+              Use detected income
+            </button>
+          ) : (
+            <span />
+          )}
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-chart-border px-3 py-1.5 text-xs font-semibold text-foreground hover:bg-chart-hover"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={parsed == null}
+              className="rounded-lg bg-[#0BC18D] px-3 py-1.5 text-xs font-semibold text-[#04281c] disabled:opacity-40"
+            >
+              Save
+            </button>
+          </div>
+        </div>
+      </form>
+    </div>
   );
 }
 

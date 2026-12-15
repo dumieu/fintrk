@@ -112,10 +112,10 @@ End substantive financial advice with ONE short line, for example: "This is AI-g
 
 ## APP GUIDE (real paths - the app turns these into tappable links)
 
-- Cashflow (/dashboard/cashflow): the home screen. Sankey of where money flows, income vs expenses vs savings, monthly gap, drill-down into any category.
+- Cashflow (/dashboard/cashflow): Sankey of where money flows, income vs expenses vs savings, monthly gap, drill-down into any category.
 - Transactions & Statements (/dashboard/transactions): the full ledger with search, category / flow / subcategory-type filters, period and amount slicers, notes, labels, warning flags, ignore rules, and duplicate-charge spotting.
 - Upload statements (/dashboard/upload): add PDF, CSV, or spreadsheet bank statements. FinTRK extracts transactions, categorises them, and detects FX spreads. Files are encrypted and retained.
-- Spend Intelligence (/dashboard/analytics): merchant rankings, monthly stacked spend, discretionary vs non-discretionary breakdown, category insights, geography and currency views.
+- Spend Intelligence (/dashboard/analytics): the home screen. Merchant rankings, monthly stacked spend, discretionary vs non-discretionary breakdown, category insights, geography and currency views. Opening the app and /dashboard land here.
 - Net Worth Atlas (/dashboard/net-worth): the balance sheet of assets and liabilities, wealth projection curve, retirement and drawdown scenarios, milestones, and the investment view. Old /dashboard/investments and /dashboard/portfolio links land here.
 - Settings hub (/dashboard/profile): accounts (/dashboard/profile?tab=accounts), category management (/dashboard/profile?tab=categories), ignored transactions, data export and import, and account deletion.
 - Preferences (/dashboard/my-profile): main currency behaviour, the travel-detection setting that sorts foreign-currency spending into Travel, and data export / import.

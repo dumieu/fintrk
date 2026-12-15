@@ -589,6 +589,14 @@ export const goals = pgTable(
 
 // ─── AI Insights ─────────────────────────────────────────────────────────────
 
+export const monthlyEditions = pgTable("monthly_editions", {
+  userId: varchar("user_id", { length: 255 }).primaryKey(),
+  issued: timestamp("issued", { withTimezone: true }),
+  revision: uuid("revision").defaultRandom().notNull(),
+  edition: text("edition"),
+  priority: text("priority"),
+});
+
 export const aiInsights = pgTable(
   "ai_insights",
   {

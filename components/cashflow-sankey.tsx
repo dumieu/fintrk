@@ -1,5 +1,6 @@
 "use client";
 
+import { EditionClue } from "@/components/edition/surfaces";
 import { useMemo, useState, useId, useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import type { MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
@@ -1600,6 +1601,7 @@ function BreakdownTooltip({
           No further breakdown for this node.
         </div>
       ) : null}
+      <EditionClue category={node.name} currency={currency} />
       </motion.div>
     </SankeyTooltipPortal>
   );

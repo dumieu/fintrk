@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -28,6 +29,8 @@ import {
   type WindowRange,
 } from "@/lib/analytics/spend-signals";
 import { formatCurrencyInteger } from "@/lib/format";
+import { placeHoverCard } from "@/lib/smart-tooltip-position";
+import { EditionClue } from "@/components/edition/surfaces";
 import { cn } from "@/lib/utils";
 import {
   bandPath,
@@ -71,6 +74,10 @@ export interface MorphChartProps {
   showIncome: boolean;
   /** False when the layers are not total spend (a drill-down, a size filter), so income is no yardstick. */
   incomeComparable?: boolean;
+  /** Household income is a fixed amount, so the green line is horizontal. */
+  incomeFlat?: boolean;
+  /** Right-click on the green income line. */
+  onIncomeContextMenu?: (point: { x: number; y: number }) => void;
   showTrend: boolean;
   /** Spend target per period, in the series' own granularity. */
   target: number | null;
@@ -188,6 +195,8 @@ export function MorphChart({
   surface,
   showIncome,
   incomeComparable = true,
+  incomeFlat = false,
+  onIncomeContextMenu,
   showTrend,
   target,
   onTargetChange,
@@ -209,6 +218,7 @@ export function MorphChart({
   const [axisHot, setAxisHot] = useState<number | null>(null);
   const [ghostHot, setGhostHot] = useState(false);
   const [dragYMax, setDragYMax] = useState<number | null>(null);
+  const [incomeHot, setIncomeHot] = useState(false);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -264,9 +274,14 @@ export function MorphChart({
     return clipOpenMonth(rollingMean(src, rollWin, Math.min(3, rollWin)), lastComplete);
   }, [totals, lastComplete, rollWin]);
   const incomeLine = useMemo(() => {
+    if (incomeFlat) {
+      const v = series.income.find((x) => x != null && x > 0);
+      if (v == null) return series.income.map(() => null);
+      return series.income.map(() => v);
+    }
     const src = series.income.map((v, i) => (i < lastComplete ? v : null));
     return clipOpenMonth(rollingMean(src, rollWin, Math.min(3, rollWin)), lastComplete);
-  }, [series.income, lastComplete, rollWin]);
+  }, [series.income, lastComplete, rollWin, incomeFlat]);
   const hasIncome = useMemo(() => incomeLine.some((v) => v != null), [incomeLine]);
 
   const incomeOn = showIncome && incomeComparable && hasIncome && !filtered && g !== "day";
@@ -388,6 +403,31 @@ export function MorphChart({
     return d;
   };
 
+  /** Right-click target: screen pixels from the pointer to the green line. */
+  const hitIncome = (clientX: number, clientY: number): boolean => {
+    if (!incomeOn || !onIncomeContextMenu || !lines.income || layout !== "stack") return false;
+    const svg = svgRef.current;
+    const line = lines.income;
+    if (!svg) return false;
+    const rect = svg.getBoundingClientRect();
+    const vbW = svg.viewBox.baseVal.width || rect.width;
+    const vbH = svg.viewBox.baseVal.height || rect.height;
+    if (!(rect.width > 0) || !(rect.height > 0) || !(vbW > 0) || !(vbH > 0)) return false;
+    const sx = rect.width / vbW;
+    const sy = rect.height / vbH;
+    const half = (geom.stride - 1) / 2;
+    const from = Math.max(line.a, iFirst - 1) * geom.stride + half;
+    const to = Math.min(line.b, iLast + 1) * geom.stride + half;
+    const limit = 18 * 18;
+    for (let m = Math.round(from); m <= to; m++) {
+      const u = Math.floor(m / geom.stride) + (m % geom.stride) / (geom.stride - 1);
+      const dx = clientX - (rect.left + X(u) * sx);
+      const dy = clientY - (rect.top + Y(line.samples[m]) * sy);
+      if (dx * dx + dy * dy <= limit) return true;
+    }
+    return false;
+  };
+
   /** Area between income and spend trend, split into surplus and deficit. */
   const ribbon = (() => {
     const t = lines.trend;
@@ -460,6 +500,8 @@ export function MorphChart({
         ? prev
         : next,
     );
+    const hot = hitIncome(e.clientX, e.clientY);
+    setIncomeHot((prev) => (prev === hot ? prev : hot));
   };
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -523,6 +565,7 @@ export function MorphChart({
   const hoverX = hover
     ? { l: frame.xs[hover.i * geom.stride], r: frame.xs[hover.i * geom.stride + geom.stride - 1] }
     : null;
+  const column = screenColumn(svgRef.current, hoverX, hover?.clientX ?? 0);
   const hoverSeg =
     hover && hover.k != null
       ? {
@@ -554,6 +597,12 @@ export function MorphChart({
       )}
       tabIndex={0}
       onKeyDown={onKeyDown}
+      onContextMenu={(e) => {
+        if (!hitIncome(e.clientX, e.clientY)) return;
+        e.preventDefault();
+        setHover(null);
+        onIncomeContextMenu?.({ x: e.clientX, y: e.clientY });
+      }}
       onBlur={() => setHover((h) => (h?.keyboard ? null : h))}
       role="group"
       aria-label="Spend over time. Use the left and right arrow keys to step through periods."
@@ -1054,9 +1103,12 @@ export function MorphChart({
           width={box.w}
           height={baseY + 4}
           fill="transparent"
-          style={{ cursor: hover?.k != null ? "pointer" : "crosshair" }}
+          style={{ cursor: incomeHot ? "context-menu" : hover?.k != null ? "pointer" : "crosshair" }}
           onPointerMove={onPointerMove}
-          onPointerLeave={() => setHover(null)}
+          onPointerLeave={() => {
+            setHover(null);
+            setIncomeHot(false);
+          }}
           onClick={(e) => {
             const at = locate(e.clientX, e.clientY);
             if (at && at.k != null) onSegmentClick?.(layers[at.k].name, series.keys[at.i]);
@@ -1141,16 +1193,16 @@ export function MorphChart({
               spikes={spikes}
               index={hover.i}
               layer={hover.k}
-              clientX={hover.clientX}
               clientY={hover.clientY}
-              columnLeft={(svgRef.current?.getBoundingClientRect().left ?? 0) + (hoverX?.l ?? 0)}
-              columnRight={(svgRef.current?.getBoundingClientRect().left ?? 0) + (hoverX?.r ?? 0)}
+              columnLeft={column.left}
+              columnRight={column.right}
               currency={currency}
               symbol={symbol}
               surface={surface}
               incomeComparable={incomeComparable && !filtered}
               spendTrend={trendOn ? trend[hover.i] ?? null : null}
               incomeTrend={incomeOn ? incomeLine[hover.i] ?? null : null}
+              incomeName={incomeFlat ? "Household" : "Income"}
               clickable={Boolean(onSegmentClick)}
             />,
             document.body,
@@ -1161,14 +1213,14 @@ export function MorphChart({
 }
 
 /** Green income line against the white 12-month spend line, and the gap between them. */
-function TrendGap({ spend, income, symbol }: { spend: number; income: number; symbol: string }) {
+function TrendGap({ spend, income, symbol, incomeName = "Income" }: { spend: number; income: number; symbol: string; incomeName?: string }) {
   const gap = income - spend;
   const ahead = gap >= 0;
   const tone = ahead ? INCOME_LINE : "#FF6B6B";
   const max = Math.max(spend, income, 1);
   return (
     <div className="mt-2 space-y-1.5 rounded-xl border border-chart-border bg-chart-muted/70 px-2.5 py-2">
-      <TrendRow label="Income" color={INCOME_LINE} value={income} width={(income / max) * 100} symbol={symbol} />
+      <TrendRow label={incomeName} color={INCOME_LINE} value={income} width={(income / max) * 100} symbol={symbol} />
       <TrendRow label="12-mo" color="var(--si-spend-line)" value={spend} width={(spend / max) * 100} symbol={symbol} />
       <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-chart-border/80 pt-1.5">
         <span className="text-[10px] text-muted-foreground">{ahead ? "Income ahead of spend" : "Spend ahead of income"}</span>
@@ -1196,7 +1248,7 @@ function TrendRow({
 }) {
   return (
     <div className="flex items-center gap-2">
-      <span className="flex w-14 shrink-0 items-center gap-1.5 text-[9px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
+      <span className="flex w-[5.4rem] shrink-0 items-center gap-1.5 text-[9px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
         <span className="h-[2px] w-3 shrink-0 rounded-full" style={{ background: color }} />
         {label}
       </span>
@@ -1230,6 +1282,21 @@ function DeltaChip({ value, label, invert = false }: { value: number; label: str
   );
 }
 
+/** Bar edges in screen pixels. SVG user units are scaled when the drawing box and the viewBox differ. */
+function screenColumn(
+  svg: SVGSVGElement | null,
+  hoverX: { l: number; r: number } | null,
+  fallbackX: number,
+): { left: number; right: number } {
+  const rect = svg?.getBoundingClientRect();
+  const vb = svg?.viewBox.baseVal.width ?? 0;
+  if (!rect || !hoverX || !Number.isFinite(hoverX.l) || !Number.isFinite(hoverX.r) || vb <= 0) {
+    return { left: fallbackX, right: fallbackX };
+  }
+  const sx = rect.width / vb;
+  return { left: rect.left + hoverX.l * sx, right: rect.left + hoverX.r * sx };
+}
+
 function ChartTooltip({
   series,
   totals,
@@ -1237,7 +1304,6 @@ function ChartTooltip({
   spikes,
   index,
   layer,
-  clientX,
   clientY,
   columnLeft,
   columnRight,
@@ -1247,6 +1313,7 @@ function ChartTooltip({
   incomeComparable,
   spendTrend,
   incomeTrend,
+  incomeName = "Income",
   clickable,
 }: {
   series: SpendSeries;
@@ -1255,7 +1322,6 @@ function ChartTooltip({
   spikes: Spike[];
   index: number;
   layer: number | null;
-  clientX: number;
   clientY: number;
   columnLeft: number;
   columnRight: number;
@@ -1267,6 +1333,7 @@ function ChartTooltip({
   spendTrend: number | null;
   /** Green income line at this candle. Null when it is not drawn. */
   incomeTrend: number | null;
+  incomeName?: string;
   clickable: boolean;
 }) {
   const g = series.granularity;
@@ -1328,20 +1395,41 @@ function ChartTooltip({
   const spikeAt = new Map(spikes.filter((s) => s.index === index).map((s) => [s.layer, s]));
 
   const linesReady = spendTrend != null && incomeTrend != null;
-  const width = 412;
-  const estHeight = 170 + shown.length * 23 + (income != null ? 22 : 0) + (linesReady ? 78 : 0);
-  const vw = typeof window !== "undefined" ? window.innerWidth : 1440;
-  const vh = typeof window !== "undefined" ? window.innerHeight : 900;
-  const placeRight = columnRight + 16 + width <= vw - 8;
-  const left = placeRight ? columnRight + 16 : Math.max(8, columnLeft - 16 - width);
-  const top = Math.min(Math.max(8, clientY - 72), Math.max(8, vh - estHeight - 8));
-  void clientX;
+  const tipRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const el = tipRef.current;
+    if (!el) return;
+    const place = () => {
+      placeHoverCard(el, {
+        anchorLeft: columnLeft,
+        anchorRight: columnRight,
+        clientY,
+        preferredWidth: 412,
+      });
+    };
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(el);
+    const vv = window.visualViewport;
+    window.addEventListener("resize", place);
+    vv?.addEventListener("resize", place);
+    vv?.addEventListener("scroll", place);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", place);
+      vv?.removeEventListener("resize", place);
+      vv?.removeEventListener("scroll", place);
+    };
+  }, [clientY, columnLeft, columnRight, index, layer, shown.length, linesReady, income, clickable, partial, rest]);
 
   return (
     <div
+      ref={tipRef}
       role="tooltip"
+      data-si-tip=""
       className="si-tooltip pointer-events-none fixed z-[260] rounded-2xl border border-chart-border p-3.5 text-card-foreground"
-      style={{ left, top, width }}
+      style={{ width: 412 }}
     >
       <div className="flex items-center justify-between gap-2">
         <p className="si-mono text-[9.5px] font-semibold uppercase tracking-[0.18em] text-muted-foreground">
@@ -1367,7 +1455,7 @@ function ChartTooltip({
       {income != null ? (
         <div className="mt-2 flex items-center justify-between rounded-lg bg-chart-muted px-2 py-1 text-[10.5px]">
           <span className="text-muted-foreground">
-            Income <span className="font-semibold tabular-nums text-foreground">{compactMoney(income, symbol)}</span>
+            {incomeName} <span className="font-semibold tabular-nums text-foreground">{compactMoney(income, symbol)}</span>
           </span>
           <span className={cn("font-bold tabular-nums", income - total >= 0 ? "text-[#0BC18D]" : "text-[#FF6B6B]")}>
             {income - total >= 0 ? "+" : "-"}
@@ -1376,7 +1464,10 @@ function ChartTooltip({
         </div>
       ) : null}
 
-      {linesReady ? <TrendGap spend={spendTrend} income={incomeTrend} symbol={symbol} /> : null}
+      {linesReady ? <TrendGap spend={spendTrend} income={incomeTrend} symbol={symbol} incomeName={incomeName} /> : null}
+      {g === "month" && incomeComparable && (
+        <EditionClue month={key} currency={currency} category={layer == null ? undefined : series.layers[layer]?.name} />
+      )}
 
       <div className="mt-2.5 space-y-[3px] border-t border-chart-border pt-2.5">
         <div className="flex items-center justify-end gap-2 px-1.5 text-[8px] font-semibold uppercase tracking-[0.14em] text-muted-foreground/70">

@@ -1,9 +1,7 @@
 "use client";
 
-import { useEffect, type ReactNode } from "react";
-import { usePathname } from "next/navigation";
+import { type ReactNode } from "react";
 import { DashboardHeader } from "@/components/dashboard-header";
-import { rememberPage } from "@/lib/device-memory";
 import {
   DashboardRibbonProvider,
   useDashboardRibbonValue,
@@ -40,11 +38,6 @@ export function DashboardLayoutChrome({
   children: ReactNode;
   sessionActive?: boolean;
 }) {
-  const pathname = usePathname();
-  useEffect(() => {
-    if (pathname) rememberPage(pathname);
-  }, [pathname]);
-
   return (
     <DashboardRibbonProvider>
       <DashboardLayoutChromeInner sessionActive={sessionActive}>{children}</DashboardLayoutChromeInner>

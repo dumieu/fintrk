@@ -10,6 +10,16 @@ export type WipeCounts = Record<string, number>;
 
 type SqlStep = { label: string; query: string; params: unknown[] };
 
+// A ledger reset erases financial content, not the monthly usage limit.
+function clearEdition(userId: string, deleting = false): SqlStep {
+  return {
+    label: "monthlyEditions",
+    query: deleting ? "DELETE FROM monthly_editions WHERE user_id = $1 RETURNING 1"
+      : "UPDATE monthly_editions SET edition = NULL, priority = NULL, revision = gen_random_uuid() WHERE user_id = $1 RETURNING 1",
+    params: [userId],
+  };
+}
+
 /** user_id-scoped tables (Clerk id). Children first for FK safety. */
 const USER_ID_TABLES = [
   "transactions",
@@ -61,6 +71,7 @@ function buildWipeSteps(
   options: { deleteUserRow?: boolean; deleteSubmissions?: boolean },
 ): SqlStep[] {
   const steps: SqlStep[] = [];
+  if (knownTables.has("monthly_editions")) steps.push(clearEdition(clerkUserId, options.deleteUserRow));
 
   if (knownTables.has("merchants") && knownTables.has("user_categories")) {
     steps.push({
@@ -209,6 +220,7 @@ export async function wipeLedgerForReplace(clerkUserId: string): Promise<WipeCou
   const counts: WipeCounts = {};
   const candidateTables = [
     ...REPLACE_LEDGER_TABLES,
+    "monthly_editions",
     "merchants",
     "category_rules",
     "user_categories",
@@ -216,6 +228,7 @@ export async function wipeLedgerForReplace(clerkUserId: string): Promise<WipeCou
   ];
   const knownTables = await tablesThatExist(candidateTables);
   const steps: SqlStep[] = [];
+  if (knownTables.has("monthly_editions")) steps.push(clearEdition(clerkUserId));
 
   if (knownTables.has("merchants") && knownTables.has("user_categories")) {
     steps.push({
@@ -361,6 +374,7 @@ export async function wipeUserData(
 
   const candidateTables = [
     ...USER_ID_TABLES,
+    "monthly_editions",
     ...ACCOUNT_DELETE_CLERK_ID_TABLES,
     ...SUBMISSION_TABLES,
     "merchants",

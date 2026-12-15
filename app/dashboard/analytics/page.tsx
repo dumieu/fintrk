@@ -1,6 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
+import { useEdition } from "@/components/edition/provider";
+import { EditionAnalytics } from "@/components/edition/search";
 import { readSpendFilters, writeSpendFilters } from "@/lib/device-memory";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { MerchantsAnalyticsList } from "@/components/merchants-analytics-list";
@@ -33,6 +35,15 @@ import { useAppHref } from "@/lib/app-base-path";
 import { WorkspacePanelShell } from "@/components/workspace-panels/workspace-panel-shell";
 
 export default function AnalyticsPage() {
+  const { eligible } = useEdition();
+  return (
+    <Suspense>
+      <EditionAnalytics enabled={eligible}><AnalyticsWorkspace /></EditionAnalytics>
+    </Suspense>
+  );
+}
+
+function AnalyticsWorkspace() {
   const uploadHref = useAppHref("/upload");
   const [hasData, setHasData] = useState<boolean | null>(null);
   const [merchantFilter, setMerchantFilter] = useState("");

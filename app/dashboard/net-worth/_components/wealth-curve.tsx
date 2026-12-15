@@ -18,6 +18,8 @@ const DEBT_BAND_RATIO = 0.16;
 
 export interface WealthCurveProps {
   series: YearPoint[];
+  planSeries?: YearPoint[];
+  showInsight?: boolean;
   bands: MonteCarloBandPoint[] | null;
   settings: NetWorthSettings;
   currency: string;
@@ -32,6 +34,8 @@ export interface WealthCurveProps {
 
 export function WealthCurve({
   series,
+  planSeries,
+  showInsight,
   bands,
   settings,
   currency,
@@ -47,8 +51,8 @@ export function WealthCurve({
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   const view = useMemo(
-    () => buildChart(series, bands, settings, currency, mode, showBands, showClasses, fiAge, depletionAge),
-    [series, bands, settings, currency, mode, showBands, showClasses, fiAge, depletionAge],
+    () => buildChart(series, bands, settings, currency, mode, showBands, showClasses, fiAge, depletionAge, planSeries),
+    [series, bands, settings, currency, mode, showBands, showClasses, fiAge, depletionAge, planSeries],
   );
 
   const innerW = CHART_W - PADDING.left - PADDING.right;
@@ -86,15 +90,19 @@ export function WealthCurve({
   }, [dragging, onRetirementAgeChange, clientXToAge, settings.retirementAge]);
 
   const val = (p: YearPoint) => (mode === "real" ? p.realNetWorth : p.netWorth);
+  const reference = showInsight && hoverPoint
+    ? planSeries?.[hoverPoint.year] ?? series[hoverPoint.year - 1]
+    : null;
+  const delta = hoverPoint && reference ? Math.round(val(hoverPoint)) - Math.round(val(reference)) : null;
 
   return (
     <div className="relative w-full">
       <svg
         ref={svgRef}
         viewBox={`0 0 ${CHART_W} ${CHART_H}`}
-        preserveAspectRatio="none"
+        preserveAspectRatio="xMidYMid meet"
         overflow="visible"
-        className="h-[460px] w-full select-none sm:h-[560px]"
+        className="aspect-[15/7] h-auto w-full select-none"
         onMouseMove={(e) => {
           if (dragging) return;
           const rect = (e.currentTarget as SVGSVGElement).getBoundingClientRect();
@@ -183,6 +191,9 @@ export function WealthCurve({
         ))}
 
         {/* deterministic net worth line */}
+        {view.planLine && (
+          <path d={view.planLine} fill="none" stroke="var(--muted-foreground)" strokeWidth="2" strokeDasharray="8 5" />
+        )}
         <path d={view.netWorthLine} fill="none" stroke="url(#nwGradStroke)" strokeWidth="2.6" filter="url(#nwGlow)" />
 
         {/* zero line emphasis when curve can go negative */}
@@ -304,8 +315,14 @@ export function WealthCurve({
       <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[10px]">
         <span className="inline-flex items-center gap-1.5 text-muted-foreground">
           <span className="h-0.5 w-4 rounded-full" style={{ background: "linear-gradient(90deg,#2CA2FF,#0BC18D,#ECAA0B)" }} />
-          Your plan
+          {planSeries ? "Preview" : "Your plan"}
         </span>
+        {planSeries && (
+          <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+            <span className="w-4 border-t-2 border-dashed" />
+            Your plan
+          </span>
+        )}
         {showBands && bands && (
           <>
             <span className="inline-flex items-center gap-1.5 text-muted-foreground">
@@ -337,7 +354,10 @@ export function WealthCurve({
       {hoverPoint && (
         <div
           className="pointer-events-none absolute top-2 z-10 w-[270px] rounded-xl border border-chart-border bg-card/95 px-3 py-2.5 text-xs text-foreground shadow-[var(--chart-tooltip-shadow)] backdrop-blur-md"
-          style={{
+          style={showInsight ? {
+            maxWidth: "100%",
+            left: `clamp(0px, ${view.xToPx(hoverPoint.year) / CHART_W * 100}% + ${hoverPoint.year > horizonYears / 2 ? -284 : 14}px, 100% - 270px)`,
+          } : {
             left: `${(hoverPoint.year / horizonYears) * 100}%`,
             transform: hoverPoint.year > horizonYears * 0.72 ? "translateX(-108%)" : "translateX(8%)",
           }}
@@ -359,8 +379,14 @@ export function WealthCurve({
           </div>
           <div className="mt-0.5 text-base font-bold tabular-nums">
             {formatCurrencyInteger(val(hoverPoint), currency)}
-            {mode === "real" && <span className="ml-1 text-[10px] font-medium text-muted-foreground">today's $</span>}
+            {mode === "real" && <span className="ml-1 text-[10px] font-medium text-muted-foreground">today&apos;s $</span>}
           </div>
+          {delta != null && (
+            <p className="mt-0.5 text-[11px] font-medium tabular-nums text-teal-800 dark:text-teal-300">
+              {delta === 0 ? "No change" : `${formatCurrencyInteger(Math.abs(delta), currency)} ${delta > 0 ? "higher" : "lower"}`}
+              {planSeries ? " vs. your plan" : " vs. the previous year"}
+            </p>
+          )}
 
           {/* year flows */}
           <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-0.5 border-t border-chart-border pt-1.5 text-[10px]">
@@ -427,6 +453,7 @@ function buildChart(
   showClasses: boolean,
   fiAge: number | null,
   depletionAge: number | null,
+  planSeries?: YearPoint[],
 ) {
   const innerW = CHART_W - PADDING.left - PADDING.right;
   const fullInnerH = CHART_H - PADDING.top - PADDING.bottom;
@@ -445,8 +472,9 @@ function buildChart(
   const xToPx = (year: number) => PADDING.left + (innerW * (year - xs[0])) / yearSpan;
 
   // Y domain: deterministic series + (clamped) MC p90.
-  const detMax = Math.max(1, ...series.map(v));
-  const detMin = Math.min(0, ...series.map(v));
+  const values = [...series.map(v), ...(planSeries?.map(v) ?? [])];
+  const detMax = Math.max(1, ...values);
+  const detMin = Math.min(0, ...values);
   let hi = detMax;
   let lo = detMin;
   if (showBands && bands) {
@@ -500,8 +528,7 @@ function buildChart(
   }
 
   // deterministic line
-  const nwPts = series.map((p) => `${xToPx(p.year)},${yToPx(v(p))}`);
-  const netWorthLine = `M ${nwPts.join(" L ")}`;
+  const line = (points: YearPoint[]) => `M ${points.map((p) => `${xToPx(p.year)},${yToPx(v(p))}`).join(" L ")}`;
 
   // Monte Carlo fan paths
   let bandOuterPath: string | null = null;
@@ -546,7 +573,8 @@ function buildChart(
     yTicks,
     zeroY,
     assetLayers: layerPaths,
-    netWorthLine,
+    netWorthLine: line(series),
+    planLine: planSeries && line(planSeries),
     bandOuterPath,
     bandInnerPath,
     medianLine,

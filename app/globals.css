@@ -1655,6 +1655,19 @@ html[data-mobile-nudge="done"] .m-nudge {
 .si-root {
   font-feature-settings: "tnum" 1, "cv11" 1;
 }
+/* A chart slot keeps a landscape plot. Extra window height stays empty
+   instead of stretching the drawing. --chart-aspect is width / height. */
+.chart-stage {
+  container-type: size;
+}
+.chart-stage-frame {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  max-height: calc(100cqw / var(--chart-aspect, 1.8));
+}
 .si-chart svg {
   display: block;
   overflow: visible;

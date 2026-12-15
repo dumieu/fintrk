@@ -23,6 +23,7 @@ import {
 } from "@/lib/format";
 import { countryDisplayName, flagEmoji, transactionTypeLabel } from "@/lib/transaction-flags";
 import { CardNetworkLogo } from "@/components/card-network-logo";
+import { EditionClue } from "@/components/edition/surfaces";
 import { cn } from "@/lib/utils";
 
 export interface TransactionInsightData {
@@ -93,6 +94,7 @@ function TransactionInsightPanel({ txn }: { txn: TransactionInsightData }) {
       )}
     >
       <div className="rounded-[0.9rem] bg-popover px-3.5 py-3 backdrop-blur-xl overflow-hidden">
+        <EditionClue txn={txn.id} currency={txn.baseCurrency} />
         <section className="mb-1">
           <Row label="As on statement" icon={Receipt}>
             <span className="whitespace-pre-wrap break-words font-mono text-[10px] text-muted-foreground">

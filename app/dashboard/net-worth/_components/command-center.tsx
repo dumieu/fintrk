@@ -25,10 +25,12 @@ export function CommandCenter({
   projection,
   mc,
   settings,
+  previewing = false,
 }: {
   projection: ProjectionResult;
   mc: MonteCarloResult | null;
   settings: NetWorthSettings;
+  previewing?: boolean;
 }) {
   const { today, fiAge, freedomNumber, liquidToday, depletionAge, atRetirement, debtFreeAge } = projection;
   const currency = settings.currency;
@@ -63,7 +65,7 @@ export function CommandCenter({
         <div className="min-w-0">
           <div className="inline-flex items-center gap-1.5 rounded-full border border-chart-border bg-chart-muted px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
             <Sparkles className="h-3 w-3" style={{ color: "#0BC18D" }} />
-            Net Worth Atlas · Live
+            Net Worth Atlas · {previewing ? "Scenario preview" : "Live"}
           </div>
           <h1 className="mt-3 text-4xl font-black tracking-tight text-foreground sm:text-6xl">
             <CountUp value={today.netWorth} formatter={(n) => formatCurrencyInteger(Math.round(n), currency)} />

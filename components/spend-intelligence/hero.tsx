@@ -1,6 +1,7 @@
 "use client";
 
 import type { ReactNode } from "react";
+import { Pencil } from "lucide-react";
 import {
   compactMoney,
   formatPct,
@@ -31,6 +32,8 @@ function Stat({
   className,
   onClick,
   hint,
+  onEdit,
+  editActive = false,
 }: {
   label: string;
   children: ReactNode;
@@ -38,11 +41,13 @@ function Stat({
   className?: string;
   onClick?: () => void;
   hint?: string;
+  onEdit?: () => void;
+  editActive?: boolean;
 }) {
   const inner = (
     <>
       <Eyebrow>
-        {label}
+        <span className={cn("inline-block max-w-full truncate align-bottom", onEdit && "pr-4")}>{label}</span>
         {onClick ? <span className="ml-1 text-foreground/70 transition-transform group-hover:translate-x-0.5"> ›</span> : null}
       </Eyebrow>
       <div className="flex items-end gap-2 text-[21px] font-semibold leading-none tracking-tight tabular-nums text-foreground">
@@ -64,7 +69,25 @@ function Stat({
       </button>
     );
   }
-  return <div className={cls}>{inner}</div>;
+  return (
+    <div className={cn(cls, "relative")}>
+      {onEdit ? (
+        <button
+          type="button"
+          onClick={onEdit}
+          aria-label="Set household income"
+          title="Set household income"
+          className={cn(
+            "absolute top-0 right-0 z-10 grid h-4 w-4 place-items-center rounded text-muted-foreground/80 transition-colors hover:bg-foreground/[0.06] hover:text-foreground",
+            editActive && "text-[#34E6B0]",
+          )}
+        >
+          <Pencil className="h-2.5 w-2.5" strokeWidth={2.25} />
+        </button>
+      ) : null}
+      {inner}
+    </div>
+  );
 }
 
 export interface HeroProps {
@@ -79,6 +102,9 @@ export interface HeroProps {
   spark: readonly number[];
   /** Null when income cannot be compared with what is on screen. */
   incomeAvg: number | null;
+  /** Fixed household income for this period. Replaces the per-period spend figure. */
+  householdIncome?: number | null;
+  onEditIncome?: () => void;
   projection: Projection | null;
   /** Opens the month in progress. */
   onProjectionClick?: () => void;
@@ -98,6 +124,8 @@ export function Hero({
   unit,
   spark,
   incomeAvg,
+  householdIncome = null,
+  onEditIncome,
   projection,
   onProjectionClick,
   narrative,
@@ -105,8 +133,9 @@ export function Hero({
   symbol,
   loading = false,
 }: HeroProps) {
+  const incomeSet = householdIncome != null && householdIncome > 0;
   const shownTotal = useAnimatedNumber(total);
-  const shownAvg = useAnimatedNumber(avg);
+  const shownAvg = useAnimatedNumber(householdIncome != null && householdIncome > 0 ? householdIncome : avg);
   const net = incomeAvg != null ? incomeAvg - avg : null;
   const shownNet = useAnimatedNumber(net ?? 0);
   const ratio = incomeAvg != null && incomeAvg > 0 ? avg / incomeAvg : null;
@@ -167,10 +196,19 @@ export function Hero({
       <div className="grid min-w-0 grid-cols-3 gap-4 self-stretch">
         <Stat
           label={`Per ${unit}`}
-          foot={spark.length > 1 ? `across ${spark.length} ${unit}s` : undefined}
+          onEdit={onEditIncome}
+          editActive={incomeSet}
+          foot={incomeSet ? "household income" : spark.length > 1 ? `across ${spark.length} ${unit}s` : undefined}
         >
           {compactMoney(shownAvg, symbol)}
-          <Sparkline values={spark} width={54} height={18} className="mb-px text-muted-foreground" fill />
+          <Sparkline
+            values={spark}
+            flat={incomeSet}
+            width={54}
+            height={18}
+            className={cn("mb-px", incomeSet ? "text-[#34E6B0]" : "text-muted-foreground")}
+            fill={!incomeSet}
+          />
         </Stat>
 
         {net != null && ratio != null ? (

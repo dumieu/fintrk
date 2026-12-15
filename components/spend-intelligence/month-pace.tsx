@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { FocusCard } from "@/components/edition/surfaces";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { animate, motion, useReducedMotion } from "framer-motion";
 import { AlertTriangle, ArrowLeft, Check, Target, X } from "lucide-react";
 import {
@@ -951,7 +952,7 @@ export function MonthPaceView({
             <Parts parts={said.verdict.parts} />
           </p>
 
-          <div className="flex min-h-[250px] shrink-0 flex-col rounded-xl border border-chart-border bg-chart-surface p-3 lg:min-h-[210px] lg:flex-[1.15] lg:shrink">
+          <div className="chart-stage flex min-h-[210px] shrink-0 flex-col rounded-xl border border-chart-border bg-chart-surface p-3 lg:min-h-[210px] lg:flex-[1.15] lg:shrink" style={{ "--chart-aspect": "2.15" } as CSSProperties}>
             <div className="mb-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-[10px] text-muted-foreground">
               <span className="si-mono text-[9.5px] font-semibold uppercase tracking-[0.2em]">Pace, day by day</span>
               <span className="inline-flex items-center gap-1.5">
@@ -974,7 +975,7 @@ export function MonthPaceView({
               ) : null}
               <span className="ml-auto hidden xl:inline">Everyday spend and bills. One-offs are counted apart.</span>
             </div>
-            <div className="min-h-0 flex-1">
+            <div className="chart-stage-frame min-h-0 flex-1">
               <PaceChart pace={pace} symbol={symbol} accent={chartAccent} />
             </div>
           </div>
@@ -999,6 +1000,7 @@ export function MonthPaceView({
         {/* Right: the plan and what stands out */}
         <div className="scrollbar-slim flex min-w-0 flex-col gap-2.5 pb-1 lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain lg:pr-0.5">
           <PlanCard pace={pace} plan={said.plan} symbol={symbol} target={target} onTargetChange={onTargetChange} />
+          <FocusCard kind="pace" />
 
           {said.insights.map((ins, i) => (
             <motion.div

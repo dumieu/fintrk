@@ -1,15 +1,15 @@
 "use client";
 
-import { useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
 import {
   Briefcase,
   TrendingUp,
-  Calendar,
   ArrowDown,
   LineChart,
   Landmark,
 } from "lucide-react";
 import { MAX_PROJECTION_AGE, type NetWorthSettings, type ProjectionResult } from "@/lib/net-worth";
+import { formatCurrencyInteger } from "@/lib/format";
 import { DobInput } from "./dob-input";
 
 /** Matches `app/api/net-worth/route.ts` zod caps for manual entry. */
@@ -28,11 +28,13 @@ export function LeverDeck({
   projection,
   onChange,
   dobFallbackAge,
+  onUndoPreview,
 }: {
   settings: NetWorthSettings;
   projection: ProjectionResult;
   onChange: (patch: Partial<NetWorthSettings>) => void;
   dobFallbackAge: number;
+  onUndoPreview?: () => void;
 }) {
   const onDobChange = (patch: { birthMonth: number | null; birthYear: number | null }) => {
     const next: Partial<NetWorthSettings> = { ...patch };
@@ -48,6 +50,9 @@ export function LeverDeck({
   };
 
   const savingsRate = projection.savingsRate;
+  const money = (value: number) => onUndoPreview
+    ? formatCurrencyInteger(value, settings.currency)
+    : shortMoney(value, settings.currency);
 
   return (
     <div className="rounded-3xl border border-chart-border bg-chart-muted/40 p-5 backdrop-blur-sm sm:p-7">
@@ -58,18 +63,30 @@ export function LeverDeck({
             The lever deck
           </h2>
           <p className="mt-1 text-xs text-muted-foreground">
-            Every lever rewires the entire atlas in real time - curve, freedom age, success odds, milestones.
+            {onUndoPreview
+              ? "Adjust the preview here. Your plan and date of birth stay unchanged."
+              : "Every lever rewires the entire atlas in real time - curve, freedom age, success odds, milestones."}
           </p>
         </div>
         <div className="max-w-md">
-          <DobInput
-            compact
-            birthMonth={settings.birthMonth}
-            birthYear={settings.birthYear}
-            fallbackAge={settings.currentAge}
-            accent="#AD74FF"
-            onChange={onDobChange}
-          />
+          {onUndoPreview ? (
+            <button
+              type="button"
+              onClick={onUndoPreview}
+              className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-500/20 dark:text-emerald-300"
+            >
+              Undo preview
+            </button>
+          ) : (
+            <DobInput
+              compact
+              birthMonth={settings.birthMonth}
+              birthYear={settings.birthYear}
+              fallbackAge={settings.currentAge}
+              accent="#AD74FF"
+              onChange={onDobChange}
+            />
+          )}
         </div>
       </div>
 
@@ -89,8 +106,7 @@ export function LeverDeck({
             min={0}
             max={500_000}
             step={1_000}
-            money
-            currency={settings.currency}
+            money={money}
             manualMax={ANNUAL_MANUAL_MAX}
             onChange={(v) => onChange({ annualIncome: v })}
           />
@@ -111,8 +127,7 @@ export function LeverDeck({
             min={0}
             max={50_000}
             step={100}
-            money
-            currency={settings.currency}
+            money={money}
             manualMax={MONTHLY_MANUAL_MAX}
             onChange={(v) => onChange({ monthlyContribution: v })}
           />
@@ -179,8 +194,7 @@ export function LeverDeck({
             min={0}
             max={120_000}
             step={1_000}
-            money
-            currency={settings.currency}
+            money={money}
             manualMax={ANNUAL_MANUAL_MAX}
             onChange={(v) => onChange({ postRetirementIncome: v })}
           />
@@ -202,8 +216,7 @@ export function LeverDeck({
             min={0}
             max={20_000}
             step={100}
-            money
-            currency={settings.currency}
+            money={money}
             manualMax={MONTHLY_MANUAL_MAX}
             onChange={(v) => onChange({ monthlyContributionPost: v })}
           />
@@ -224,8 +237,7 @@ export function LeverDeck({
             min={0}
             max={500_000}
             step={1_000}
-            money
-            currency={settings.currency}
+            money={money}
             manualMax={ANNUAL_MANUAL_MAX}
             onChange={(v) => onChange({ annualDrawdown: v })}
           />
@@ -237,8 +249,7 @@ export function LeverDeck({
             min={0}
             max={300_000}
             step={1_000}
-            money
-            currency={settings.currency}
+            money={money}
             manualMax={ANNUAL_MANUAL_MAX}
             onChange={(v) => onChange({ annualDrawdownPre: v })}
           />
@@ -338,9 +349,8 @@ function Slider({
   format,
   suffix,
   onChange,
-  money = false,
+  money,
   manualMax,
-  currency,
 }: {
   accent: string;
   label: string;
@@ -351,9 +361,8 @@ function Slider({
   format?: (v: number) => string;
   suffix?: string;
   onChange: (v: number) => void;
-  money?: boolean;
+  money?: (value: number) => string;
   manualMax?: number;
-  currency?: string;
 }) {
   const id = useId();
   const forRange = money ? Math.min(Math.max(value, min), max) : value;
@@ -382,13 +391,13 @@ function Slider({
           height: "5px",
         }}
       />
-      {money && currency != null && manualMax != null ? (
+      {money && manualMax != null ? (
         <span className="flex shrink-0 items-baseline gap-0.5">
           <AmountInput
             value={value}
             onCommit={(n) => onChange(Math.min(manualMax, n))}
             accent={accent}
-            currency={currency}
+            displayValue={money(value)}
             ariaLabel={`${label} amount`}
           />
           {suffix && <span className="text-[9px] font-semibold text-muted-foreground">{suffix}</span>}
@@ -430,34 +439,27 @@ function AmountInput({
   value,
   onCommit,
   accent,
-  currency,
+  displayValue,
   ariaLabel,
 }: {
   value: number;
   onCommit: (n: number) => void;
   accent: string;
-  currency: string;
+  displayValue: string;
   ariaLabel: string;
 }) {
-  const [focused, setFocused] = useState(false);
-  const [text, setText] = useState(() => shortMoney(value, currency));
-
-  useEffect(() => {
-    if (!focused) setText(shortMoney(value, currency));
-  }, [value, focused, currency]);
+  const [text, setText] = useState<string | null>(null);
 
   const commit = () => {
-    setFocused(false);
+    if (text == null) return;
+    setText(null);
     const raw = text.replace(/,/g, "").trim().replace(/^\s*\$\s*/i, "");
     if (raw === "") {
       onCommit(0);
       return;
     }
     const n = Number(raw.replace(/[^0-9.]/g, ""));
-    if (!Number.isFinite(n) || n < 0) {
-      setText(shortMoney(value, currency));
-      return;
-    }
+    if (!Number.isFinite(n) || n < 0) return;
     onCommit(Math.max(0, Math.round(n)));
   };
 
@@ -469,10 +471,9 @@ function AmountInput({
       aria-label={ariaLabel}
       className="min-w-[64px] max-w-[92px] shrink-0 rounded-md border border-transparent px-1.5 py-0.5 text-right text-[11px] font-bold tabular-nums outline-none focus:border-chart-border"
       style={{ background: `${accent}22`, color: accent }}
-      value={text}
+      value={text ?? displayValue}
       onChange={(e) => setText(e.target.value)}
       onFocus={() => {
-        setFocused(true);
         setText(value === 0 ? "" : String(Math.round(value)));
       }}
       onBlur={commit}

@@ -1,6 +1,10 @@
 "use client";
 
-import { memo, useEffect, useState, useCallback, useRef, useMemo, type CSSProperties, type MouseEvent } from "react";
+import { memo, Suspense, useEffect, useState, useCallback, useRef, useMemo, type CSSProperties, type MouseEvent } from "react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { useEdition } from "@/components/edition/provider";
+import { readSearchScope, scopePreview, type SearchScope } from "@/lib/edition/search";
+import { countryDisplayName } from "@/lib/transaction-flags";
 import { motion } from "framer-motion";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -87,6 +91,8 @@ interface Filters {
   accountNumber: string;
   amountMin: number;
   amountMax: number;
+  /** Exact search bounds can fall outside the slider's range or between its steps. */
+  editionAmount?: Pick<SearchScope, "amountMin" | "amountMax">;
   countryIso: string;
   /** Exact merchant key. Empty means no merchant filter. */
   merchant: string;
@@ -139,6 +145,7 @@ function txnFiltersDirty(f: Filters): boolean {
     f.accountNumber !== d.accountNumber ||
     f.amountMin !== d.amountMin ||
     f.amountMax !== d.amountMax ||
+    f.editionAmount !== undefined ||
     f.countryIso !== d.countryIso ||
     f.merchant !== d.merchant ||
     f.label !== d.label ||
@@ -295,6 +302,8 @@ function buildTransactionQueryParams(f: Filters, page: number, listGroupId?: num
   if (f.accountNumber.trim()) params.set("accountNumber", f.accountNumber.trim());
   if (f.amountMin > AMOUNT_RANGE_MIN) params.set("amountMin", f.amountMin.toString());
   if (f.amountMax < AMOUNT_RANGE_MAX) params.set("amountMax", f.amountMax.toString());
+  if (f.editionAmount?.amountMin != null) params.set("amountMin", String(f.editionAmount.amountMin));
+  if (f.editionAmount?.amountMax != null) params.set("amountMax", String(f.editionAmount.amountMax));
   if (f.countryIso) params.set("countryIso", f.countryIso);
   if (f.merchant) params.set("merchant", f.merchant);
   if (f.label) params.set("label", f.label);
@@ -433,6 +442,39 @@ function AmountRangeSlider({
 }
 
 export default function TransactionsPage() {
+  return <Suspense><EditionTransactions /></Suspense>;
+}
+
+function EditionTransactions() {
+  const { eligible } = useEdition();
+  const params = useSearchParams();
+  const router = useRouter();
+  const href = useAppHref("/transactions");
+  const scope = eligible ? readSearchScope(params) : null;
+  if (!scope || scope.compare || scope.excludeId) return <Ledger />;
+  return <Ledger key={params.toString()} scope={scope} clearScope={() => router.replace(href)} />;
+}
+
+function initialFilters(scope?: SearchScope): Filters {
+  if (!scope) return { ...DEFAULT_TXN_FILTERS };
+  const { categoryGroupId, categoryId, warningOnly, amountMin, amountMax } = scope;
+  return {
+    ...DEFAULT_TXN_FILTERS,
+    search: scope.search ?? "",
+    dateFrom: scope.dateFrom ?? "",
+    dateTo: scope.dateTo ?? "",
+    categoryGroupId: categoryGroupId == null ? "" : String(categoryGroupId),
+    categoryId: categoryId == null ? "" : String(categoryId),
+    countryIso: scope.countryIso ?? "",
+    flowTheme: scope.flowTheme ?? "",
+    subcategoryType: scope.subcategoryType ?? "",
+    warningOnly: warningOnly === "true",
+    isRecurring: scope.isRecurring ?? "",
+    editionAmount: amountMin != null || amountMax != null ? { amountMin, amountMax } : undefined,
+  };
+}
+
+function Ledger({ scope, clearScope }: { scope?: SearchScope; clearScope?: () => void }) {
   const uploadHref = useAppHref("/upload");
   const [txns, setTxns] = useState<Transaction[]>([]);
   const [total, setTotal] = useState(0);
@@ -445,7 +487,11 @@ export default function TransactionsPage() {
   const [listRefreshKey, setListRefreshKey] = useState(0);
   const [deleteInProgress, setDeleteInProgress] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
-  const [filters, setFilters] = useState<Filters>({ ...DEFAULT_TXN_FILTERS });
+  const [filters, setFilters] = useState<Filters>(() => initialFilters(scope));
+  const resetFilters = useCallback(() => {
+    if (clearScope) clearScope();
+    else setFilters({ ...DEFAULT_TXN_FILTERS });
+  }, [clearScope]);
   const [rowMenu, setRowMenu] = useState<{ x: number; y: number; txn: Transaction } | null>(null);
   useEffect(() => {
     const openWarnings = () => setFilters((f) => (f.warningOnly ? f : { ...f, warningOnly: true }));
@@ -555,6 +601,8 @@ export default function TransactionsPage() {
   /** Drop category filter if missing, or if it does not match the selected parent flow. */
   useEffect(() => {
     if (!filters.categoryId) return;
+    // The options endpoint omits unused categories. A search for one should stay empty.
+    if (filters.categoryId === String(scope?.categoryId)) return;
     if (categoryOptions.length === 0) return;
     const opt = categoryOptions.find((o) => o.value === filters.categoryId);
     if (!opt) {
@@ -564,7 +612,7 @@ export default function TransactionsPage() {
     if (filters.flowTheme && opt.flowTheme !== filters.flowTheme) {
       setFilters((f) => ({ ...f, categoryId: "" }));
     }
-  }, [categoryOptions, filters.categoryId, filters.flowTheme]);
+  }, [categoryOptions, filters.categoryId, filters.flowTheme, scope?.categoryId]);
 
   useEffect(() => {
     setSelectedIds(new Set());
@@ -583,6 +631,7 @@ export default function TransactionsPage() {
     filters.accountNumber,
     filters.amountMin,
     filters.amountMax,
+    filters.editionAmount,
     filters.countryIso,
     filters.merchant,
     filters.label,
@@ -1208,7 +1257,7 @@ export default function TransactionsPage() {
       if (e.metaKey || e.ctrlKey || e.altKey || hasOpenEscapeLayer()) return;
       if (e.key === "Escape" && txnFiltersDirty(filtersRef.current)) {
         e.preventDefault();
-        setFilters({ ...DEFAULT_TXN_FILTERS });
+        resetFilters();
         return;
       }
       const target = e.target instanceof HTMLElement ? e.target : null;
@@ -1275,7 +1324,7 @@ export default function TransactionsPage() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [handleSelect]);
+  }, [handleSelect, resetFilters]);
 
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-app-canvas">
@@ -1344,7 +1393,7 @@ export default function TransactionsPage() {
             className="flex min-w-0 flex-col gap-6 pt-5 pb-4 sm:flex-row sm:flex-nowrap sm:items-center sm:gap-3"
           >
             <ResetFiltersButton
-              onClick={() => setFilters({ ...DEFAULT_TXN_FILTERS })}
+              onClick={resetFilters}
               disabled={!txnFiltersDirty(filters)}
             />
             <div className="relative w-full min-w-0 shrink-0 sm:w-[16.666%]">
@@ -1359,14 +1408,17 @@ export default function TransactionsPage() {
               />
             </div>
             <div className="min-w-0 w-full sm:max-w-[22%] sm:flex-none">
-              <AmountRangeSlider
+              {scope && filters.editionAmount ? (
+                <FilterChip label="Amount" value={scopePreview(filters.editionAmount, [])[0]}
+                  onClear={() => setFilters((f) => ({ ...f, editionAmount: undefined }))} />
+              ) : <AmountRangeSlider
                 min={AMOUNT_RANGE_MIN}
                 max={AMOUNT_RANGE_MAX}
                 step={AMOUNT_STEP}
                 valueMin={filters.amountMin}
                 valueMax={filters.amountMax}
                 onChange={(lo, hi) => setFilters((f) => ({ ...f, amountMin: lo, amountMax: hi }))}
-              />
+              />}
             </div>
             <div className="min-w-0 w-full sm:max-w-[11.5rem] sm:flex-none">
               <TransactionPeriodFilter
@@ -1518,8 +1570,24 @@ export default function TransactionsPage() {
           </div>
         </div>
 
-        {(filters.merchant || filters.label || filters.categoryGroupId || filters.categoryId) && (
+        {(filters.merchant || filters.label || filters.categoryGroupId || filters.categoryId ||
+          (scope && (filters.countryIso || filters.flowTheme || filters.subcategoryType || filters.isRecurring))) && (
           <div className="mb-2 flex flex-wrap items-center gap-1.5">
+            {scope && filters.countryIso && (
+              <FilterChip label="Country" value={countryDisplayName(filters.countryIso)}
+                onClear={() => setFilters((f) => ({ ...f, countryIso: "" }))} />
+            )}
+            {scope && filters.flowTheme && (
+              <FilterChip label="Flow" value={filters.flowTheme} onClear={() => onFlowThemeSelect("")} />
+            )}
+            {scope && filters.subcategoryType && (
+              <FilterChip label="Type" value={filters.subcategoryType}
+                onClear={() => setFilters((f) => ({ ...f, subcategoryType: "" }))} />
+            )}
+            {scope && filters.isRecurring && (
+              <FilterChip label="Recurring" value={filters.isRecurring === "true" ? "Yes" : "No"}
+                onClear={() => setFilters((f) => ({ ...f, isRecurring: "" }))} />
+            )}
             {filters.merchant ? (
               <FilterChip
                 label="Merchant"

@@ -9,5 +9,5 @@ export default async function Home() {
   }
   const { userId } = await resilientAuth();
   if (!userId) redirect("/unauth1");
-  redirect("/dashboard");
+  redirect("/dashboard/analytics");
 }

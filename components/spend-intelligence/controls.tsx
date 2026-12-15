@@ -148,6 +148,7 @@ export function Sparkline({
   height = 18,
   color = "currentColor",
   fill = false,
+  flat = false,
   className,
 }: {
   values: readonly number[];
@@ -155,8 +156,18 @@ export function Sparkline({
   height?: number;
   color?: string;
   fill?: boolean;
+  /** One horizontal stroke, for a fixed household income. */
+  flat?: boolean;
   className?: string;
 }) {
+  if (flat) {
+    const y = (height / 2).toFixed(1);
+    return (
+      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className={className} aria-hidden>
+        <path d={`M0 ${y}H${width}`} fill="none" stroke={color} strokeWidth={1.6} strokeLinecap="round" />
+      </svg>
+    );
+  }
   if (values.length < 2) return <svg width={width} height={height} className={className} aria-hidden />;
   const max = Math.max(...values, 1e-9);
   const step = width / (values.length - 1);

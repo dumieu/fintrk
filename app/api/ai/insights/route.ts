@@ -1,149 +1,53 @@
 import { NextResponse } from "next/server";
-import { requireAppAuth } from "@/lib/auth-resilient";
-import { db, resilientQuery } from "@/lib/db";
-import { transactions, aiInsights, recurringPatterns, userCategories } from "@/lib/db/schema";
-import { excludeCardPaymentsSql, excludeIgnoredSql, excludeRecurringCardPaymentsSql, excludeRecurringIgnoredSql } from "@/lib/db/excluded-transactions";
-import { eq, and, gte, sql, desc } from "drizzle-orm";
-import { completeLunaJson, LUNA_MODEL } from "@/lib/openai-complete";
-import { logAiCost } from "@/lib/ai-cost";
-import { logServerError } from "@/lib/safe-error";
-import { ef, efJson } from "@/lib/crypto/encryption";
+import { DEMO_USER_ID, requireAppAuth } from "@/lib/auth-resilient";
+import { paidEditionWindow } from "@/lib/edition/billing";
+import { readEvidence } from "@/lib/edition/ledger";
+import { getOrIssue, readEdition, savePriority } from "@/lib/edition/service";
+import type { Priority } from "@/lib/edition/types";
 
-export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-const NO_STORE = { "Cache-Control": "no-store" } as const;
+function reply(body: unknown, status = 200) {
+  return NextResponse.json(body, { status, headers: { "Cache-Control": "private, no-store" } });
+}
 
-export async function POST() {
+function amount(value: unknown) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 1e12 ? value : null;
+}
+
+// All actions, including reads of a previously issued report, require paid coverage.
+export async function POST(request: Request) {
+  const gate = await requireAppAuth();
+  if (!gate.ok) return gate.response;
+  const { userId } = gate;
+  if (userId === DEMO_USER_ID) return reply(null, 403);
+  const input = await request.json().catch(() => null);
+  if (!["open", "evidence", "priority"].includes(input?.action)) return reply(null, 400);
   try {
-    const gate = await requireAppAuth();
-    if (!gate.ok) return gate.response;
-    const { userId } = gate;
-
-    const threeMonthsAgo = new Date();
-    threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - 3);
-    const dateFrom = threeMonthsAgo.toISOString().split("T")[0];
-
-    const [categoryTotals, recurring, txnCount] = await Promise.all([
-      resilientQuery(() =>
-        db.select({
-          category: userCategories.name,
-          total: sql<string>`SUM(ABS(CAST(${transactions.baseAmount} AS numeric)))`,
-          count: sql<number>`COUNT(*)::int`,
-        }).from(transactions)
-          .leftJoin(
-            userCategories,
-            and(
-              eq(transactions.categoryId, userCategories.id),
-              eq(userCategories.userId, userId),
-            ),
-          )
-          .where(
-            and(eq(transactions.userId, userId), excludeCardPaymentsSql(), excludeIgnoredSql(), gte(transactions.postedDate, dateFrom), sql`CAST(${transactions.baseAmount} AS numeric) < 0`),
-          ).groupBy(userCategories.name).orderBy(sql`SUM(ABS(CAST(${transactions.baseAmount} AS numeric))) DESC`).limit(15),
-      ),
-      resilientQuery(() =>
-        db.select().from(recurringPatterns).where(
-          and(
-            eq(recurringPatterns.userId, userId),
-            excludeRecurringCardPaymentsSql(), excludeRecurringIgnoredSql(),
-            eq(recurringPatterns.isActive, true),
-          ),
-        ),
-      ),
-      resilientQuery(() =>
-        db.select({ count: sql<number>`COUNT(*)::int` }).from(transactions).where(and(eq(transactions.userId, userId), excludeCardPaymentsSql(), excludeIgnoredSql())),
-      ),
-    ]);
-
-    if ((txnCount[0]?.count ?? 0) < 5) {
-      return NextResponse.json({ error: "Need at least 5 transactions for insights" }, { status: 400, headers: NO_STORE });
+    const window = await paidEditionWindow(userId);
+    if (!window || !(window.start <= Date.now() && Date.now() < window.end)) return reply(null, 403);
+    const state = input.action === "open"
+      ? await getOrIssue(userId, window, amount(input.target))
+      : await readEdition(userId);
+    if (Date.now() >= window.end) return reply(null, 403);
+    const { edition, priority, revision } = state;
+    if (input.action === "open") return reply({ edition, priority, expires: window.end });
+    if (!edition || !revision || edition.created !== input.created) return reply(null, 409);
+    if (input.action === "evidence") {
+      const card = edition.findings.find(f => f.id === input.id);
+      if (!card) return reply(null, 404);
+      return reply(await readEvidence(userId, edition.currency, card.ids));
     }
-
-    const spendingSummary = categoryTotals.map((c) => `${c.category ?? "Uncategorized"}: $${parseFloat(c.total).toFixed(0)} (${c.count} txns)`).join("\n");
-    const recurringSummary = recurring.map((r) => `${r.merchantName}: $${Math.abs(parseFloat(r.expectedAmount)).toFixed(0)}/${r.intervalLabel}`).join("\n");
-
-    const prompt = `Analyze this user's spending data from the last 3 months and provide actionable financial insights.
-
-SPENDING BY CATEGORY (last 3 months):
-${spendingSummary}
-
-RECURRING COMMITMENTS:
-${recurringSummary || "None detected yet"}
-
-Return a JSON object with:
-{
-  "summary": "2-3 sentence executive summary of their financial health",
-  "anomalies": [{"title": "string", "description": "string", "severity": "info|warning|alert"}],
-  "savings_opportunities": [{"title": "string", "description": "string", "potential_monthly_savings": number}],
-  "prediction": {"next_month_spend": number, "trend": "increasing|stable|decreasing", "key_driver": "string"}
-}`;
-
-    const result = await completeLunaJson({
-      user: prompt,
-      temperature: 0.3,
-      maxOutputTokens: 4096,
-    });
-
-    const aiText = result.text ?? "{}";
-    await logAiCost({
-      userId,
-      model: LUNA_MODEL,
-      query: "insights",
-      inputTokens: result.usage.inputTokens,
-      outputTokens: result.usage.outputTokens,
-      cachedInputTokens: result.usage.cachedInputTokens,
-      cacheWriteTokens: result.usage.cacheWriteTokens,
-    });
-
-    let parsed;
-    try { parsed = JSON.parse(aiText); } catch { parsed = { summary: "Unable to generate insights at this time." }; }
-
-    if (parsed.summary) {
-      await resilientQuery(() =>
-        db.insert(aiInsights).values({
-          userId,
-          insightType: "monthly_summary",
-          title: ef("Monthly Financial Summary") ?? "",
-          body: ef(parsed.summary) ?? "",
-          severity: "info",
-          metadata: efJson(parsed) as unknown as Record<string, unknown>,
-        }),
-      );
+    let next: Priority | null = null;
+    if (input.category !== null) {
+      const category = edition.categories.find(c => c.name === input.category);
+      const target = amount(input.target);
+      if (!category || !target) return reply(null, 400);
+      next = { category: category.name, target, baseline: category.amount, month: edition.month, currency: edition.currency };
     }
-
-    if (parsed.anomalies) {
-      for (const anomaly of parsed.anomalies) {
-        await resilientQuery(() =>
-          db.insert(aiInsights).values({
-            userId,
-            insightType: "anomaly",
-            title: ef(anomaly.title) ?? "",
-            body: ef(anomaly.description) ?? "",
-            severity: anomaly.severity ?? "info",
-          }),
-        );
-      }
-    }
-
-    if (parsed.savings_opportunities) {
-      for (const opp of parsed.savings_opportunities) {
-        await resilientQuery(() =>
-          db.insert(aiInsights).values({
-            userId,
-            insightType: "savings_opportunity",
-            title: ef(opp.title) ?? "",
-            body: ef(opp.description) ?? "",
-            severity: "positive",
-            metadata: efJson({ potential_monthly_savings: opp.potential_monthly_savings }) as unknown as Record<string, unknown>,
-          }),
-        );
-      }
-    }
-
-    return NextResponse.json({ success: true, insights: parsed }, { headers: NO_STORE });
-  } catch (err) {
-    logServerError("api/ai/insights", err);
-    return NextResponse.json({ error: "Failed to generate insights" }, { status: 500, headers: NO_STORE });
+    if (!await savePriority(userId, revision, next)) return reply(null, 409);
+    return reply({ priority: next });
+  } catch {
+    return reply({ error: "The monthly edition is unavailable." }, 503);
   }
 }

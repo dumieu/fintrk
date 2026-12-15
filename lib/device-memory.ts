@@ -1,8 +1,7 @@
-/** Device-local memory: last dashboard page and Spend Intelligence filters. */
+/** Device-local memory for Spend Intelligence filters. */
 
 import { coerceTaxonomy, type TaxonomyPick } from "@/lib/analytics/taxonomy-filter";
 
-const PAGE_KEY = "fintrk-last-page";
 const FILTER_KEY = "fintrk-spend-filters";
 
 const MONTH = /^\d{4}-\d{2}$/;
@@ -83,27 +82,4 @@ export function writeSpendFilters(patch: Partial<SpendFilterMemory>): void {
   } catch {
     /* storage unavailable */
   }
-}
-
-export function rememberPage(pathname: string): void {
-  if (typeof window === "undefined") return;
-  if (!pathname.startsWith("/dashboard/")) return;
-  if (pathname === "/dashboard" || pathname.startsWith("/dashboard/upgrade")) return;
-  if (pathname.includes("..")) return;
-  try {
-    window.localStorage.setItem(PAGE_KEY, pathname);
-  } catch {
-    /* storage unavailable */
-  }
-}
-
-export function readLastPage(): string {
-  if (typeof window === "undefined") return "/dashboard/cashflow";
-  try {
-    const p = window.localStorage.getItem(PAGE_KEY) ?? "";
-    if (p.startsWith("/dashboard/") && !p.startsWith("/dashboard/upgrade") && !p.includes("..")) return p;
-  } catch {
-    /* storage unavailable */
-  }
-  return "/dashboard/cashflow";
 }

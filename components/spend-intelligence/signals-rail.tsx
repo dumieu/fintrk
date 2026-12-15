@@ -22,6 +22,7 @@ import {
 } from "@/lib/analytics/spend-signals";
 import { cn } from "@/lib/utils";
 import { surfaceColor } from "./morph-chart";
+import { FocusCard } from "@/components/edition/surfaces";
 
 function CardShell({ children, className }: { children: ReactNode; className?: string }) {
   return (
@@ -306,6 +307,7 @@ export function SignalsRail({
 
   return (
     <aside className={cn("scrollbar-slim flex min-h-0 flex-col gap-2.5 overflow-y-auto overscroll-contain pb-1", className)} aria-label="Signals">
+      <FocusCard />
       {rows.length > 0 ? (
         <CardShell>
           <CardTitle aside={diverging && priorLabel ? `vs ${priorLabel}` : undefined}>

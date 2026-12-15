@@ -71,7 +71,7 @@ export default async function Unauth1() {
     const { auth } = await import("@clerk/nextjs/server");
     ({ userId } = await auth());
   }
-  if (userId) redirect("/dashboard");
+  if (userId) redirect("/dashboard/analytics");
 
   return (
     <div className="overflow-x-hidden text-white">

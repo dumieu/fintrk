@@ -10,6 +10,7 @@ import {
   TransactionsStatementsSlicer,
 } from "@/components/transactions-statements-slicer";
 import { AppsLauncher } from "@/components/apps-launcher";
+import { EditionTrigger } from "@/components/edition/surfaces";
 
 /**
  * Static title for each top-level dashboard page. The header swaps its label
@@ -54,6 +55,7 @@ export function DashboardHeader({
         <div className="flex shrink-0 items-center gap-2">
           <AppsLauncher current="fin" size={44} />
           <HamburgerMenu sessionActive={sessionActive} />
+          <EditionTrigger transactions={showTxStatementsSlicer} />
         </div>
         <div className="flex min-w-0 flex-1 flex-col justify-center leading-tight">
           {showTxStatementsSlicer ? (
